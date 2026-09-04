@@ -23,7 +23,7 @@ pub use backend::{
     BackendHandle, ExitWatch, InstanceExit, LambdaBackend, RuntimeApiAddress, RuntimeError,
     WarmInstance,
 };
-pub use docker::{extract_zip, runtime_to_image, DockerBackend};
+pub use docker::{extract_zip, runtime_to_image, zip_inline_source, DockerBackend};
 pub use facade::{InvocationContext, LambdaRuntime, RunOutcome, TakenInstances};
 pub use k8s::{K8sBackend, K8sBackendError};
 
