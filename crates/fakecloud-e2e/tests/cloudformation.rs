@@ -583,7 +583,11 @@ async fn cloudformation_custom_resource_invokes_lambda() {
     assert_eq!(invocation_event["ResourceType"], "Custom::MyResource");
     assert_eq!(invocation_event["LogicalResourceId"], "MyCustom");
     assert_eq!(invocation_event["ResourceProperties"]["Foo"], "bar");
-    assert_eq!(invocation_event["ResourceProperties"]["Count"], 42);
+    // The template says `"Count": 42`, but CloudFormation stringifies every
+    // scalar in ResourceProperties before the handler sees it, so the event
+    // carries "42". Handlers rely on this: cfn-response and the CDK Python
+    // handlers call string methods on these values.
+    assert_eq!(invocation_event["ResourceProperties"]["Count"], "42");
 
     // 4. The stack is complete once the handler answered; deleting it sends a
     //    Delete with the resource's properties and waits for that answer too.
@@ -613,7 +617,7 @@ async fn cloudformation_custom_resource_invokes_lambda() {
     let delete_event = delete_event.expect("the stack delete invokes the handler");
     assert_eq!(delete_event["PhysicalResourceId"], "custom-MyCustom");
     assert_eq!(delete_event["ResourceProperties"]["Foo"], "bar");
-    assert_eq!(delete_event["ResourceProperties"]["Count"], 42);
+    assert_eq!(delete_event["ResourceProperties"]["Count"], "42");
     wait_for_stack_status(&cf_client, "custom-resource-stack", "DELETE_COMPLETE").await;
 }
 
