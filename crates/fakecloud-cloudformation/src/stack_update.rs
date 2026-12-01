@@ -2910,6 +2910,17 @@ pub(crate) fn settle_interrupted_updates(state: &mut CloudFormationState) {
             settle_interrupted_update(stack);
         }
     }
+    // The restart ended any change set's run along with its stack's.
+    for change_set in state
+        .extras
+        .get_mut("change_sets")
+        .into_iter()
+        .flat_map(|sets| sets.values_mut())
+    {
+        if change_set["ExecutionStatus"] == "EXECUTE_IN_PROGRESS" {
+            change_set["ExecutionStatus"] = serde_json::json!("EXECUTE_FAILED");
+        }
+    }
 }
 
 struct ValidationConflict {
@@ -3129,6 +3140,28 @@ mod tests {
         ] {
             assert!(!status_allows_update(status), "{status}");
         }
+    }
+
+    /// A restart ends the run of a change set that was `EXECUTE_IN_PROGRESS`
+    /// (its stack settles as interrupted), so the change set records
+    /// `EXECUTE_FAILED` instead of staying in progress for ever. Others keep
+    /// their status.
+    #[test]
+    fn a_restart_fails_a_change_set_still_executing() {
+        let mut state = CloudFormationState::new("123456789012", "us-east-1");
+        let sets = state.extras.entry("change_sets".to_string()).or_default();
+        for (id, status) in [
+            ("running", "EXECUTE_IN_PROGRESS"),
+            ("ready", "AVAILABLE"),
+            ("done", "EXECUTE_COMPLETE"),
+        ] {
+            sets.insert(id.to_string(), json!({"ExecutionStatus": status}));
+        }
+        settle_interrupted_updates(&mut state);
+        let status = |id: &str| state.extras["change_sets"][id]["ExecutionStatus"].clone();
+        assert_eq!(status("running"), "EXECUTE_FAILED");
+        assert_eq!(status("ready"), "AVAILABLE");
+        assert_eq!(status("done"), "EXECUTE_COMPLETE");
     }
 
     #[test]
