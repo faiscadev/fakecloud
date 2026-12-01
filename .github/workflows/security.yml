@@ -137,6 +137,14 @@ jobs:
       # protect no real secret; a timing side channel needs a remote
       # high-precision oracle against a key worth stealing, which an emulator
       # does not have. Same policy as RUSTSEC-2023-0071 above.
+      #
+      # RUSTSEC-2026-0600 (kube-client `openssl-tls` trusts OpenSSL's default
+      # CA store besides the configured cluster CA) covers only the
+      # `openssl-tls` connector. The workspace builds kube 0.95 with
+      # `rustls-tls` and default features off, no `openssl` crate is in
+      # Cargo.lock, and the advisory states the `rustls-tls` connector trusts
+      # only the configured CA. The fix is in kube-client 4.2.1 / 5.2.0, a
+      # major jump from 0.95; reassess when kube is upgraded.
       - run: |
           cargo audit \
             --ignore RUSTSEC-2026-0098 \
@@ -158,4 +166,5 @@ jobs:
             --ignore RUSTSEC-2026-0346 \
             --ignore RUSTSEC-2026-0349 \
             --ignore RUSTSEC-2026-0382 \
-            --ignore RUSTSEC-2026-0387
+            --ignore RUSTSEC-2026-0387 \
+            --ignore RUSTSEC-2026-0600
