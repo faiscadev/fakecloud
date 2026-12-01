@@ -1531,7 +1531,11 @@ impl<'a> UpdateEngine<'a> {
         ) {
             return Err(self.fail_create(&def.logical_id, &def.resource_type, journal, &reason));
         }
-        let mut resource = match guarded(|| self.provisioner.create_resource(&resolved)) {
+        let mut resource = match guarded(|| {
+            self.provisioner
+                .resolve_dynamic_references(&resolved)
+                .and_then(|def| self.provisioner.create_resource(&def))
+        }) {
             Ok(resource) => resource,
             Err(e) => {
                 let reason = provisioning_reason(&e, false);
@@ -1699,17 +1703,20 @@ impl<'a> UpdateEngine<'a> {
             return self.apply_nested(existing, &resolved, journal, input);
         }
 
+        // Dynamic references resolve only here, after the comparison above
+        // ran on their literal text: a changed secret alone does not update
+        // the resource, and the journal keeps the template's text.
         let result = guarded(|| {
+            let definition = self.provisioner.resolve_dynamic_references(&resolved)?;
             if is_custom(&existing.resource_type) {
+                let old = previous
+                    .map(|old| self.provisioner.resolve_dynamic_properties(&old.properties))
+                    .transpose()?;
                 self.provisioner
-                    .update_custom_resource(
-                        existing,
-                        &resolved,
-                        previous.map(|old| &old.properties),
-                    )
+                    .update_custom_resource(existing, &definition, old.as_ref())
                     .map(Some)
             } else {
-                self.provisioner.update_resource(existing, &resolved)
+                self.provisioner.update_resource(existing, &definition)
             }
         });
         match result {
@@ -1882,7 +1889,11 @@ impl<'a> UpdateEngine<'a> {
             "UPDATE_IN_PROGRESS",
             Some(REPLACEMENT_REASON),
         );
-        let created = guarded(|| self.provisioner.create_resource(resolved));
+        let created = guarded(|| {
+            self.provisioner
+                .resolve_dynamic_references(resolved)
+                .and_then(|def| self.provisioner.create_resource(&def))
+        });
         let mut new = match created {
             Ok(new) => new,
             Err(e) => {
@@ -2633,7 +2644,12 @@ impl<'a> UpdateEngine<'a> {
             .get(&before.logical_id)
             .map(|saved| saved.properties.clone());
         let result = guarded(|| {
+            let definition = self.provisioner.resolve_dynamic_references(&definition)?;
             if is_custom(&before.resource_type) {
+                let in_flight = in_flight
+                    .as_ref()
+                    .map(|props| self.provisioner.resolve_dynamic_properties(props))
+                    .transpose()?;
                 self.provisioner
                     .update_custom_resource(current, &definition, in_flight.as_ref())
                     .map(Some)

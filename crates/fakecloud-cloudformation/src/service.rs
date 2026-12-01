@@ -538,7 +538,12 @@ pub(crate) fn provision_stack_resources(
             )
             .map_err(|e| failure(resource_def, e, &resources))?;
 
-            match provisioner.create_resource(&resolved_def) {
+            // Dynamic references resolve for the handler only; the stack keeps
+            // the template's text.
+            match provisioner
+                .resolve_dynamic_references(&resolved_def)
+                .and_then(|def| provisioner.create_resource(&def))
+            {
                 Ok(mut stack_resource) => {
                     physical_ids.insert(
                         stack_resource.logical_id.clone(),
