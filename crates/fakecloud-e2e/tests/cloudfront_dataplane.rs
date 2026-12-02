@@ -748,10 +748,12 @@ async fn routes_by_wildcard_alias_cname() {
     // falls through to the normal dispatch stack (an unsigned `GET /` there is
     // S3 ListBuckets) instead of being served the distribution's content.
     let r = viewer_get(&server, "example.test", "/").await;
+    let status = r.status();
     let body = r.text().await.unwrap();
+    assert_eq!(status, 200, "apex response: {body}");
     assert!(
-        !body.contains("<html>HOME</html>"),
-        "apex was served: {body}"
+        body.contains("<ListAllMyBucketsResult") && body.contains("<Name>wildcardsite</Name>"),
+        "apex was not answered by S3 ListBuckets: {body}"
     );
 }
 

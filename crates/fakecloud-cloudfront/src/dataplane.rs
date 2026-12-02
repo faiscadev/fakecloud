@@ -337,14 +337,17 @@ impl CloudFrontDataPlane {
 /// (checked 2026-10-01).
 fn alias_matches_host(alias: &str, host: &str) -> bool {
     match alias.strip_prefix('*') {
-        // `suffix` keeps the dot, so the host must have a non-empty label
-        // before it -- which is what excludes the apex.
+        // `suffix` keeps the dot, so what precedes it must be one or more
+        // non-empty labels -- which is what excludes the apex (no labels) and
+        // `a..example.com` (an empty one).
         Some(suffix) if suffix.starts_with('.') => host
             .len()
             .checked_sub(suffix.len())
-            .filter(|split| *split > 0)
-            .and_then(|split| host.get(split..))
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix)),
+            .and_then(|split| host.get(..split).zip(host.get(split..)))
+            .is_some_and(|(labels, tail)| {
+                labels.split('.').all(|label| !label.is_empty())
+                    && tail.eq_ignore_ascii_case(suffix)
+            }),
         _ => alias.eq_ignore_ascii_case(host),
     }
 }
@@ -1130,6 +1133,18 @@ mod tests {
         assert!(find_distribution_by_host(&accs, "notexample.com").is_none());
         assert!(find_distribution_by_host(&accs, ".example.com").is_none());
         assert!(find_distribution_by_host(&accs, "app.example.com.evil.test").is_none());
+    }
+
+    #[test]
+    fn wildcard_alias_does_not_match_a_host_with_an_empty_label() {
+        let accs = accounts_with(vec![dist("E1ABC", true, &["*.example.com"])]);
+        // The wildcard stands for whole labels, and a label is never empty.
+        for host in ["a..example.com", "..example.com", ".a.example.com"] {
+            assert!(
+                find_distribution_by_host(&accs, host).is_none(),
+                "{host} should not match *.example.com"
+            );
+        }
     }
 
     #[test]
