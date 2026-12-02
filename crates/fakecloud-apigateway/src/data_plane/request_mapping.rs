@@ -81,11 +81,9 @@ impl MappedRequest {
         &self.headers
     }
 
-    /// The URL to call: `uri` with its `{name}` / `{name+}` placeholders filled from the mapped
-    /// path parameters, then the query string. `forward_query` is the client's own query string,
-    /// which a proxy integration passes through; a mapped parameter replaces a client one of the
-    /// same name.
-    pub(super) fn url_for(&self, uri: &str, forward_query: Option<&str>) -> String {
+    /// `uri` with its `{name}` / `{name+}` placeholders filled from the mapped path parameters,
+    /// and nothing else added.
+    pub(super) fn expand_path(&self, uri: &str) -> String {
         let mut url = uri.to_string();
         for (name, value) in &self.path {
             let encoded = utf8_percent_encode(value, PATH_VALUE).to_string();
@@ -93,6 +91,15 @@ impl MappedRequest {
                 .replace(&format!("{{{name}+}}"), &encoded)
                 .replace(&format!("{{{name}}}"), &encoded);
         }
+        url
+    }
+
+    /// The URL to call: `uri` with its `{name}` / `{name+}` placeholders filled from the mapped
+    /// path parameters, then the query string. `forward_query` is the client's own query string,
+    /// which a proxy integration passes through; a mapped parameter replaces a client one of the
+    /// same name.
+    pub(super) fn url_for(&self, uri: &str, forward_query: Option<&str>) -> String {
+        let url = self.expand_path(uri);
         let mut parts: Vec<String> = forward_query
             .unwrap_or("")
             .split('&')

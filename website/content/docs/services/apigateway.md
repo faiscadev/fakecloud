@@ -77,7 +77,7 @@ LocalStack paywalls API Gateway v1. fakecloud implements the full REST API surfa
 
 ## Limitations
 
-- `AWS_IAM` is not enforced, and `context.identity.*` (the Cognito and IAM user fields) is always empty, so an integration that maps `context.identity.user` or `context.identity.cognitoAuthenticationProvider` onto a header sends none.
+- `AWS_IAM` is not enforced, and the Cognito and IAM user fields of `context.identity` (`user`, `cognitoAuthenticationProvider`) are always empty, so an integration that maps them onto a header sends none. `context.identity.sourceIp` is set (`127.0.0.1`).
 - Gateway response customization (per-`responseType` template overrides) renders the default response body; the AWS catalog of templated error shapes is not yet substituted.
 
 ## Source

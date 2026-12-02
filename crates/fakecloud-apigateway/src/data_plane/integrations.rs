@@ -238,10 +238,11 @@ pub(super) async fn vpc_link_proxy_mapped(
     };
 
     let original_url = integration.uri.as_deref().unwrap_or("http://localhost/");
-    let listener_port = http::Uri::try_from(original_url)
-        .ok()
-        .and_then(|u| u.port_u16())
-        .unwrap_or(80);
+    // The integration URI with the mapped path parameters filled in. Only the path:
+    // `http_proxy_mapped` adds the mapped query string, so adding it here too would send each
+    // mapped parameter twice.
+    let expanded = http::Uri::try_from(mapped.expand_path(original_url)).ok();
+    let listener_port = expanded.as_ref().and_then(|u| u.port_u16()).unwrap_or(80);
 
     let elbv2 = service
         .elbv2_state
@@ -266,8 +267,8 @@ pub(super) async fn vpc_link_proxy_mapped(
     let backend = match (bound_port, nlb) {
         (Some(port), _) => format!("http://127.0.0.1:{port}"),
         (None, Some(target)) => {
-            let account =
-                fakecloud_core::dataplane::account_of_arn(&target.target_group_arn).unwrap_or_default();
+            let account = fakecloud_core::dataplane::account_of_arn(&target.target_group_arn)
+                .unwrap_or_default();
             let endpoint = fakecloud_core::dataplane::resolve_target(
                 account,
                 &target.target_id,
@@ -276,7 +277,12 @@ pub(super) async fn vpc_link_proxy_mapped(
                 &target.load_balancer_security_groups,
             )
             .await;
-            format!("http://{}:{}", endpoint.host, endpoint.port)
+            // An IPv6 address is bracketed in a URL authority (RFC 3986 section 3.2.2).
+            let host = match endpoint.host.parse::<std::net::Ipv6Addr>() {
+                Ok(ip) => format!("[{ip}]"),
+                Err(_) => endpoint.host,
+            };
+            format!("http://{host}:{}", endpoint.port)
         }
         (None, None) => {
             return Err(bad_gateway(
@@ -285,11 +291,9 @@ pub(super) async fn vpc_link_proxy_mapped(
         }
     };
 
-    // The integration URI's path and query, on the backend's address, with the mapped path
-    // parameters filled in.
-    let expanded = mapped.url_for(original_url, None);
-    let path_and_query = http::Uri::try_from(expanded.as_str())
-        .ok()
+    // The expanded URI's path and query, on the backend's address.
+    let path_and_query = expanded
+        .as_ref()
         .and_then(|u| u.path_and_query().map(|p| p.as_str().to_string()))
         .unwrap_or_else(|| req.raw_path.clone());
     let mut proxy_integration = integration.clone();

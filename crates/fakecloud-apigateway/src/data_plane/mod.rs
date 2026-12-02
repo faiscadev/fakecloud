@@ -2829,8 +2829,13 @@ mod tests {
 
     /// An HTTP server that answers one request with its own request head.
     async fn echo_backend() -> u16 {
+        echo_backend_on("127.0.0.1:0").await
+    }
+
+    /// [`echo_backend`] listening on `addr`.
+    async fn echo_backend_on(addr: &str) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -2927,6 +2932,40 @@ mod tests {
             "{}",
             err.message()
         );
+    }
+
+    #[tokio::test]
+    async fn a_mapped_query_parameter_reaches_the_target_once() {
+        let backend = echo_backend().await;
+        let service = nlb_service(8001, &[("127.0.0.1", backend)]);
+        let mut integration = nlb_proxy_integration();
+        integration.request_parameters.insert(
+            "integration.request.querystring.mapped".to_string(),
+            "'v'".to_string(),
+        );
+        let req = make_request(HeaderMap::new());
+        let mapped = nlb_mapped(&integration, &req);
+        let response = vpc_link_proxy_mapped(&req, &integration, &mapped, None, &service)
+            .await
+            .expect("the target answers");
+        let body = String::from_utf8_lossy(response.body.expect_bytes()).to_lowercase();
+        assert!(
+            body.starts_with("get /api/ping?mapped=v http/1.1"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_target_is_reached_on_a_bracketed_address() {
+        let backend = echo_backend_on("[::1]:0").await;
+        let service = nlb_service(8001, &[("::1", backend)]);
+        let integration = nlb_proxy_integration();
+        let req = make_request(HeaderMap::new());
+        let mapped = nlb_mapped(&integration, &req);
+        let response = vpc_link_proxy_mapped(&req, &integration, &mapped, None, &service)
+            .await
+            .expect("the IPv6 target answers");
+        assert_eq!(response.status, StatusCode::OK);
     }
 
     #[tokio::test]
