@@ -3318,6 +3318,49 @@ mod tests {
             assert!(provisioner.pending_custom_invokes.lock().is_empty());
         }
 
+        /// CloudFormation stringifies scalars in both property sets of an
+        /// `Update`, as it does for `Create`: CDK's bucket deployment calls
+        /// `.lower()` on `Prune` whatever the request type.
+        #[tokio::test]
+        async fn a_custom_resource_update_stringifies_both_property_sets() {
+            let svc = make_service();
+            let typed = |prune: bool, retries: u32| {
+                json!({
+                    "Type": "Custom::Thing",
+                    "Properties": {
+                        "ServiceToken": "arn:aws:lambda:us-east-1:123456789012:function:f",
+                        "Prune": prune,
+                        "Retries": retries
+                    }
+                })
+            };
+            create(
+                &svc,
+                "s",
+                &json!({"Resources": {"Anchor": {"Type": "AWS::SNS::Topic"}}}),
+            )
+            .await;
+            let (_, outcome) = run_on(
+                &svc,
+                "s",
+                &json!({"Resources": {"Anchor": {"Type": "AWS::SNS::Topic"}, "Thing": typed(true, 1)}}),
+            );
+            assert!(outcome.succeeded);
+            let (provisioner, outcome) = run_on(
+                &svc,
+                "s",
+                &json!({"Resources": {"Anchor": {"Type": "AWS::SNS::Topic"}, "Thing": typed(false, 2)}}),
+            );
+            assert!(outcome.succeeded);
+            let invokes = provisioner.pending_custom_invokes.lock();
+            let event: Value = serde_json::from_str(&invokes[0].payload).unwrap();
+            assert_eq!(event["RequestType"], "Update");
+            assert_eq!(event["ResourceProperties"]["Prune"], "false");
+            assert_eq!(event["ResourceProperties"]["Retries"], "2");
+            assert_eq!(event["OldResourceProperties"]["Prune"], "true");
+            assert_eq!(event["OldResourceProperties"]["Retries"], "1");
+        }
+
         #[tokio::test]
         async fn a_custom_resource_update_keeps_its_id_and_sends_update() {
             let svc = make_service();
