@@ -145,7 +145,7 @@ Task state transitions fire `aws.ecs` / `ECS Task State Change` events on the de
 
 ### AWS endpoint
 
-Every container of a task gets `AWS_ENDPOINT_URL=http://<host alias>:<fakecloud port>`, so the AWS SDK inside it calls fakecloud and not the real services. This is the same deliberate deviation from AWS that Lambda functions get (on AWS the SDK's default endpoints are the right ones); `<host alias>` is the name the container already uses for the task metadata endpoints (`host.docker.internal`, or `host.containers.internal` under Podman). A container definition that sets its own `AWS_ENDPOINT_URL` keeps it. Without this a task's SDK calls went to the real service and failed with `UnrecognizedClientException` on the emulator's credentials. Not yet done for the Kubernetes backend's Pods.
+Every container of a task gets `AWS_ENDPOINT_URL=http://<host alias>:<fakecloud port>`, so the AWS SDK inside it calls fakecloud and not the real services. This is the same deliberate deviation from AWS that Lambda functions get (on AWS the SDK's default endpoints are the right ones); `<host alias>` is the name the container already uses for the task metadata endpoints (`host.docker.internal`, or `host.containers.internal` under Podman). A container definition that sets its own `AWS_ENDPOINT_URL` takes precedence and gets no injected one, but like every environment value a `localhost` or `127.0.0.1` host in it is still rewritten to the host alias, since loopback inside the container is the container itself. Without this a task's SDK calls went to the real service and failed with `UnrecognizedClientException` on the emulator's credentials. Not yet done for the Kubernetes backend's Pods.
 
 ### Task role credentials
 

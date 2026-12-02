@@ -404,17 +404,14 @@ async fn ecs_task_gets_the_emulators_aws_endpoint() {
     let endpoint = endpoint_from(&messages);
     assert_ne!(endpoint, "unset", "the task has no AWS_ENDPOINT_URL");
     // It names the host alias the container reaches fakecloud by (never loopback, which inside the
-    // container is the container itself) and fakecloud's own port.
+    // container is the container itself) and fakecloud's own port. The alias is
+    // `host.docker.internal` under Docker and `host.containers.internal` under Podman
+    // (`container_net::resolve_host_alias`).
+    let port = server.port();
     assert!(
-        endpoint.starts_with("http://")
-            && !endpoint.contains("localhost")
-            && !endpoint.contains("127.0.0.1"),
-        "unexpected endpoint {endpoint}"
-    );
-    assert!(
-        endpoint.ends_with(&format!(":{}", server.port())),
-        "endpoint {endpoint} should point at fakecloud on port {}",
-        server.port()
+        endpoint == format!("http://host.docker.internal:{port}")
+            || endpoint == format!("http://host.containers.internal:{port}"),
+        "endpoint {endpoint} should be fakecloud's port {port} on the host alias"
     );
 }
 
