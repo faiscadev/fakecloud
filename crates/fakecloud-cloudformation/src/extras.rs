@@ -227,7 +227,7 @@ fn change_set_on_stack(v: &Value, stack: &str) -> bool {
 /// Executing a change set invalidates every other change set on the same
 /// stack, since they were computed against the template it just replaced, so
 /// CloudFormation deletes them. The executed one stays, `EXECUTE_COMPLETE`.
-fn retire_sibling_change_sets(
+pub(crate) fn retire_sibling_change_sets(
     change_sets: &mut BTreeMap<String, Value>,
     executed: &str,
     stack_id: &str,

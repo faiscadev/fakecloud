@@ -2910,15 +2910,43 @@ pub(crate) fn settle_interrupted_updates(state: &mut CloudFormationState) {
             settle_interrupted_update(stack);
         }
     }
-    // The restart ended any change set's run along with its stack's.
-    for change_set in state
-        .extras
-        .get_mut("change_sets")
-        .into_iter()
-        .flat_map(|sets| sets.values_mut())
-    {
-        if change_set["ExecutionStatus"] == "EXECUTE_IN_PROGRESS" {
-            change_set["ExecutionStatus"] = serde_json::json!("EXECUTE_FAILED");
+    // The restart ended any change set's run along with its stack's. A stack in
+    // its update cleanup had succeeded (just settled, or resumed later, to
+    // `UPDATE_COMPLETE`), so its change set did too; any other run failed.
+    let succeeded: BTreeSet<String> = state
+        .stacks
+        .values()
+        .filter(|s| {
+            matches!(
+                s.status.as_str(),
+                "UPDATE_COMPLETE" | "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"
+            )
+        })
+        .map(|s| s.stack_id.clone())
+        .collect();
+    let Some(sets) = state.extras.get_mut("change_sets") else {
+        return;
+    };
+    let running: Vec<(String, Option<String>)> = sets
+        .iter()
+        .filter(|(_, v)| v["ExecutionStatus"] == "EXECUTE_IN_PROGRESS")
+        .map(|(id, v)| {
+            let won = v["StackId"]
+                .as_str()
+                .filter(|stack_id| succeeded.contains(*stack_id));
+            (id.clone(), won.map(str::to_string))
+        })
+        .collect();
+    for (id, won) in running {
+        if let Some(change_set) = sets.get_mut(&id) {
+            change_set["ExecutionStatus"] = json!(if won.is_some() {
+                "EXECUTE_COMPLETE"
+            } else {
+                "EXECUTE_FAILED"
+            });
+        }
+        if let Some(stack_id) = won {
+            crate::extras::retire_sibling_change_sets(sets, &id, &stack_id);
         }
     }
 }
@@ -3142,25 +3170,67 @@ mod tests {
         }
     }
 
-    /// A restart ends the run of a change set that was `EXECUTE_IN_PROGRESS`
-    /// (its stack settles as interrupted), so the change set records
-    /// `EXECUTE_FAILED` instead of staying in progress for ever. Others keep
-    /// their status.
+    /// A restart ends a change set's background run along with its stack's, and
+    /// the change set takes the outcome its stack settles to: a stack that had
+    /// reached its update cleanup had succeeded (it settles, or is resumed, to
+    /// `UPDATE_COMPLETE`), so its change set is `EXECUTE_COMPLETE` and, as on any
+    /// success, the stack's other change sets are deleted. Any other run failed.
+    /// Change sets that were not running keep their status.
     #[test]
-    fn a_restart_fails_a_change_set_still_executing() {
+    fn a_restart_settles_a_change_set_still_executing_from_its_stack() {
         let mut state = CloudFormationState::new("123456789012", "us-east-1");
-        let sets = state.extras.entry("change_sets".to_string()).or_default();
-        for (id, status) in [
-            ("running", "EXECUTE_IN_PROGRESS"),
-            ("ready", "AVAILABLE"),
-            ("done", "EXECUTE_COMPLETE"),
+        for (name, status) in [
+            ("cleaning", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS"),
+            ("updating", "UPDATE_IN_PROGRESS"),
+            ("unwinding", "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS"),
         ] {
-            sets.insert(id.to_string(), json!({"ExecutionStatus": status}));
+            state.stacks.insert(
+                name.to_string(),
+                Stack {
+                    name: name.to_string(),
+                    stack_id: format!("arn:stack/{name}/1"),
+                    template: String::new(),
+                    status: status.to_string(),
+                    status_reason: None,
+                    resources: Vec::new(),
+                    parameters: BTreeMap::new(),
+                    tags: BTreeMap::new(),
+                    created_at: Utc::now(),
+                    updated_at: None,
+                    description: None,
+                    notification_arns: Vec::new(),
+                    outputs: Vec::new(),
+                    enable_termination_protection: false,
+                    pending_update: None,
+                    cancel_requested: false,
+                },
+            );
+        }
+        let sets = state.extras.entry("change_sets".to_string()).or_default();
+        for (id, status, stack) in [
+            ("won", "EXECUTE_IN_PROGRESS", "cleaning"),
+            ("stale", "AVAILABLE", "cleaning"),
+            ("cut", "EXECUTE_IN_PROGRESS", "updating"),
+            ("ready", "AVAILABLE", "updating"),
+            ("lost", "EXECUTE_IN_PROGRESS", "unwinding"),
+            ("done", "EXECUTE_COMPLETE", "unwinding"),
+        ] {
+            sets.insert(
+                id.to_string(),
+                json!({"ExecutionStatus": status, "StackId": format!("arn:stack/{stack}/1")}),
+            );
         }
         settle_interrupted_updates(&mut state);
-        let status = |id: &str| state.extras["change_sets"][id]["ExecutionStatus"].clone();
-        assert_eq!(status("running"), "EXECUTE_FAILED");
+        let sets = &state.extras["change_sets"];
+        let status = |id: &str| sets[id]["ExecutionStatus"].clone();
+        assert_eq!(status("won"), "EXECUTE_COMPLETE");
+        assert!(
+            !sets.contains_key("stale"),
+            "a success retires its siblings"
+        );
+        assert_eq!(status("cut"), "EXECUTE_FAILED");
         assert_eq!(status("ready"), "AVAILABLE");
+        assert_eq!(status("lost"), "EXECUTE_FAILED");
         assert_eq!(status("done"), "EXECUTE_COMPLETE");
     }
 
