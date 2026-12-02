@@ -461,6 +461,7 @@ fn provisioning_reason(message: &str, updating: bool) -> String {
         || message.starts_with(CUSTOM_NO_RESPONSE_PREFIX)
         || message.starts_with("Modifying service token")
         || (updating && message.starts_with("CloudFormation does not support"))
+        || crate::resource_provisioner::is_resolution_error(message)
     {
         message.to_string()
     } else {
@@ -1531,7 +1532,11 @@ impl<'a> UpdateEngine<'a> {
         ) {
             return Err(self.fail_create(&def.logical_id, &def.resource_type, journal, &reason));
         }
-        let mut resource = match guarded(|| self.provisioner.create_resource(&resolved)) {
+        let mut resource = match guarded(|| {
+            self.provisioner
+                .resolve_dynamic_references(&resolved)
+                .and_then(|def| self.provisioner.create_resource(&def))
+        }) {
             Ok(resource) => resource,
             Err(e) => {
                 let reason = provisioning_reason(&e, false);
@@ -1699,17 +1704,25 @@ impl<'a> UpdateEngine<'a> {
             return self.apply_nested(existing, &resolved, journal, input);
         }
 
+        // Dynamic references resolve only here, after the comparison above
+        // ran on their literal text: a changed secret alone does not update
+        // the resource, and the journal keeps the template's text.
         let result = guarded(|| {
+            let definition = self.provisioner.resolve_dynamic_references(&resolved)?;
             if is_custom(&existing.resource_type) {
+                // What the handler was last sent, resolved then; the previous
+                // template re-resolved now could show a parameter's new value.
+                let old = match &existing.custom_properties {
+                    Some(sent) => Some(sent.clone()),
+                    None => previous
+                        .map(|old| self.provisioner.resolve_dynamic_properties(&old.properties))
+                        .transpose()?,
+                };
                 self.provisioner
-                    .update_custom_resource(
-                        existing,
-                        &resolved,
-                        previous.map(|old| &old.properties),
-                    )
+                    .update_custom_resource(existing, &definition, old.as_ref())
                     .map(Some)
             } else {
-                self.provisioner.update_resource(existing, &resolved)
+                self.provisioner.update_resource(existing, &definition)
             }
         });
         match result {
@@ -1882,7 +1895,11 @@ impl<'a> UpdateEngine<'a> {
             "UPDATE_IN_PROGRESS",
             Some(REPLACEMENT_REASON),
         );
-        let created = guarded(|| self.provisioner.create_resource(resolved));
+        let created = guarded(|| {
+            self.provisioner
+                .resolve_dynamic_references(resolved)
+                .and_then(|def| self.provisioner.create_resource(&def))
+        });
         let mut new = match created {
             Ok(new) => new,
             Err(e) => {
@@ -2633,7 +2650,12 @@ impl<'a> UpdateEngine<'a> {
             .get(&before.logical_id)
             .map(|saved| saved.properties.clone());
         let result = guarded(|| {
+            let definition = self.provisioner.resolve_dynamic_references(&definition)?;
             if is_custom(&before.resource_type) {
+                let in_flight = in_flight
+                    .as_ref()
+                    .map(|props| self.provisioner.resolve_dynamic_properties(props))
+                    .transpose()?;
                 self.provisioner
                     .update_custom_resource(current, &definition, in_flight.as_ref())
                     .map(Some)
@@ -3131,6 +3153,26 @@ mod tests {
         }
     }
 
+    /// A dynamic reference that cannot be resolved fails the resource before any
+    /// handler runs, so CloudFormation reports it as it is: the missing-parameter
+    /// and missing-secret texts appear bare in real stack events (the sources
+    /// quoted in `dynamic_references`), not as a handler's answer.
+    #[test]
+    fn a_dynamic_reference_failure_is_not_a_handler_answer() {
+        for message in [
+            "Unable to fetch parameters [/x] from parameter store for this account.",
+            "Secrets Manager can't find the specified secret. (Service: AWSSecretsManager; \
+             Status Code: 400; Error Code: ResourceNotFoundException; Request ID: r; Proxy: null)",
+            "Secret s SecretString has no key password",
+            "Dynamic references can't be used for secure values (like those stored in \
+             Parameter Store or Secrets Manager) in custom resources.",
+        ] {
+            assert_eq!(provisioning_reason(message, false), message);
+            assert_eq!(provisioning_reason(message, true), message);
+        }
+        assert!(provisioning_reason("boom", false).starts_with("Resource handler returned message"));
+    }
+
     #[test]
     fn export_owned_by_another_stack_is_the_conflict_reason() {
         let mut state = CloudFormationState::new("123456789012", "us-east-1");
@@ -3365,6 +3407,100 @@ mod tests {
                     .physical_id,
                 physical
             );
+        }
+
+        /// `OldResourceProperties` are the properties the handler was last sent,
+        /// resolved then, not the previous template re-resolved now: a plain `ssm`
+        /// reference whose parameter has since changed still shows the old value.
+        #[tokio::test]
+        async fn a_custom_resource_hears_the_old_properties_it_was_sent() {
+            let svc = make_service();
+            let template = |value: &str, rev: &str| {
+                json!({"Resources": {
+                    "P": {
+                        "Type": "AWS::SSM::Parameter",
+                        "Properties": {"Name": "/dr/v", "Type": "String", "Value": value}
+                    },
+                    "Thing": {
+                        "Type": "Custom::Thing",
+                        "DependsOn": "P",
+                        "Properties": {
+                            "ServiceToken": "arn:aws:lambda:us-east-1:123456789012:function:f",
+                            "Value": "{{resolve:ssm:/dr/v}}",
+                            "Rev": rev
+                        }
+                    }
+                }})
+            };
+            create(
+                &svc,
+                "s",
+                &json!({"Resources": {"Anchor": {"Type": "AWS::SNS::Topic"}}}),
+            )
+            .await;
+            let (_, outcome) = run_on(&svc, "s", &template("v1", "1"));
+            assert!(outcome.succeeded, "{:?}", outcome.reason);
+            let (provisioner, outcome) = run_on(&svc, "s", &template("v2", "2"));
+            assert!(outcome.succeeded, "{:?}", outcome.reason);
+            let invokes = provisioner.pending_custom_invokes.lock();
+            let event: Value = serde_json::from_str(&invokes[0].payload).unwrap();
+            assert_eq!(event["RequestType"], "Update");
+            assert_eq!(event["ResourceProperties"]["Value"], "v2");
+            assert_eq!(event["OldResourceProperties"]["Value"], "v1");
+            assert_eq!(event["OldResourceProperties"]["Rev"], "1");
+        }
+
+        /// A rollback re-applies the previous definition through the same
+        /// resolution as a create or update, so the restored resource gets the
+        /// value its reference names, not the reference's literal text.
+        #[tokio::test]
+        async fn a_rollback_resolves_the_previous_dynamic_references() {
+            let svc = make_service();
+            let template = |copy: &str, fail: bool| {
+                let mut resources = json!({
+                    "Src": {
+                        "Type": "AWS::SSM::Parameter",
+                        "Properties": {"Name": "/dr/src", "Type": "String", "Value": "one"}
+                    },
+                    "Copy": {
+                        "Type": "AWS::SSM::Parameter",
+                        "DependsOn": "Src",
+                        "Properties": {"Name": "/dr/copy", "Type": "String", "Value": copy}
+                    }
+                });
+                if fail {
+                    resources["Bad"] = json!({
+                        "Type": "AWS::SQS::Queue",
+                        "DependsOn": "Copy",
+                        "Properties": {"QueueName": "not a valid name!"}
+                    });
+                }
+                json!({"Resources": resources})
+            };
+            let copy = || {
+                fakecloud_ssm::read_parameter_value(
+                    &svc.deps.ssm,
+                    None,
+                    ACCOUNT,
+                    REGION,
+                    "/dr/copy",
+                    None,
+                )
+                .unwrap()
+                .value
+            };
+            create(
+                &svc,
+                "s",
+                &json!({"Resources": {"Anchor": {"Type": "AWS::SNS::Topic"}}}),
+            )
+            .await;
+            let (_, outcome) = run_on(&svc, "s", &template("{{resolve:ssm:/dr/src}}", false));
+            assert!(outcome.succeeded, "{:?}", outcome.reason);
+            assert_eq!(copy(), "one");
+            let (_, outcome) = run_on(&svc, "s", &template("x-{{resolve:ssm:/dr/src}}", true));
+            assert_eq!(outcome.status, "UPDATE_ROLLBACK_COMPLETE");
+            assert_eq!(copy(), "one");
         }
 
         #[tokio::test]

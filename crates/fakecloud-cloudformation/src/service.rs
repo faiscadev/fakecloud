@@ -538,7 +538,14 @@ pub(crate) fn provision_stack_resources(
             )
             .map_err(|e| failure(resource_def, e, &resources))?;
 
-            match provisioner.create_resource(&resolved_def) {
+            // Dynamic references resolve for the handler only; the stack keeps
+            // the template's text. A custom resource also keeps the resolved
+            // properties it was sent, in `custom_properties`, for its later
+            // Update and Delete events.
+            match provisioner
+                .resolve_dynamic_references(&resolved_def)
+                .and_then(|def| provisioner.create_resource(&def))
+            {
                 Ok(mut stack_resource) => {
                     physical_ids.insert(
                         stack_resource.logical_id.clone(),
@@ -2767,11 +2774,14 @@ impl CloudFormationService {
             "The following resource(s) failed to create: [{}]. ",
             failure.logical_id
         );
-        let reason = if is_custom_resource_type(&failure.resource_type)
+        // A handler's own answer, and a dynamic reference that failed before any
+        // handler ran, stand as they are.
+        let reason = if (is_custom_resource_type(&failure.resource_type)
             && (failure.reason.starts_with("Received response status")
                 || failure
                     .reason
-                    .starts_with(crate::stack_update::CUSTOM_NO_RESPONSE_PREFIX))
+                    .starts_with(crate::stack_update::CUSTOM_NO_RESPONSE_PREFIX)))
+            || crate::resource_provisioner::is_resolution_error(&failure.reason)
         {
             failure.reason.clone()
         } else {
