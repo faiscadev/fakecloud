@@ -1155,6 +1155,53 @@ fn tmpfs_size_mib(size: Option<i64>) -> i64 {
     size.unwrap_or(512).max(64)
 }
 
+/// Wrap CloudFormation's inline `Code.ZipFile` source in a real ZIP archive.
+///
+/// `AWS::Lambda::Function`'s `Code.ZipFile` is plain source text, unlike the
+/// Lambda API's `Code.ZipFile`, which is base64 of an archive. CloudFormation
+/// materialises that text into a deployment package before Lambda ever sees
+/// it, and so must we: everything downstream of `code_zip` unzips it, so
+/// handing on the bare source produces a function that creates cleanly and
+/// then dies on its first invocation inside [`extract_zip`].
+///
+/// The entry is `index` plus the runtime's extension: CloudFormation "places it
+/// in a file named `index`", and "the first part of the handler identifier must
+/// be `index`" (AWS::Lambda::Function `Code`, TemplateReference, checked
+/// 2026-12-02), so a handler naming another module fails in the runtime as it
+/// does on AWS. Inline code is for Node.js and Python only; any other runtime
+/// gets an entry with no extension rather than a rejection, so an odd template
+/// still fails in the runtime with "handler not found" instead of on a
+/// malformed archive.
+///
+/// The entry's time is pinned, not the current time, so the same source always
+/// packages to the same bytes and `CodeSha256` only changes with the code.
+pub fn zip_inline_source(source: &str, runtime: &str) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+
+    let extension = if runtime.starts_with("python") {
+        ".py"
+    } else if runtime.starts_with("nodejs") {
+        ".js"
+    } else {
+        ""
+    };
+
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .unix_permissions(0o644)
+        .last_modified_time(zip::DateTime::default());
+    writer
+        .start_file(format!("index{extension}"), options)
+        .map_err(|e| format!("Code.ZipFile could not be packaged: {e}"))?;
+    writer
+        .write_all(source.as_bytes())
+        .map_err(|e| format!("Code.ZipFile could not be packaged: {e}"))?;
+    Ok(writer
+        .finish()
+        .map_err(|e| format!("Code.ZipFile could not be packaged: {e}"))?
+        .into_inner())
+}
+
 /// Extract a ZIP archive to a destination directory.
 /// An entry copy failed: a corrupt entry (the archive's fault) reads as
 /// `InvalidData`; anything else is writing it out locally.
@@ -1636,5 +1683,63 @@ mod tests {
         run_with_stdin(&accepts, &["cp", "-", "abc:/var"], &input)
             .await
             .unwrap();
+    }
+
+    /// The regression guard for inline `Code.ZipFile`: the bytes the CFN
+    /// provisioner stores have to survive the same `extract_zip` the runtime
+    /// runs on cold start. Storing the bare source passed every metadata
+    /// assertion in the suite and failed here with "Could not find EOCD".
+    #[test]
+    fn zip_inline_source_round_trips_through_extract_zip() {
+        let source = "def handler(event, context):\n    return {'ok': True}\n";
+        let bytes = zip_inline_source(source, "python3.12").expect("packaged");
+
+        let dir = TempDir::new().expect("temp dir");
+        extract_zip(&bytes, dir.path()).expect("the runtime must be able to unzip this");
+
+        let written = std::fs::read_to_string(dir.path().join("index.py")).expect("index.py");
+        assert_eq!(written, source);
+    }
+
+    /// CloudFormation "places it in a file named `index`", and "the first part of
+    /// the handler identifier must be `index`" (AWS::Lambda::Function Code,
+    /// TemplateReference, checked 2026-12-02), so the entry is `index` whatever
+    /// the handler says. Inline code is for Node.js and Python only; any other
+    /// runtime gets an entry with no extension, which still yields a valid
+    /// archive, so the failure stays in the runtime.
+    #[test]
+    fn zip_inline_source_names_the_entry_index_for_the_runtime() {
+        let cases = [
+            ("index.handler", "nodejs20.x", "index.js"),
+            ("index.handler", "python3.12", "index.py"),
+            ("src/app.handler", "python3.12", "index.py"),
+            ("pkg.mod.handler", "python3.12", "index.py"),
+            ("index.handler", "ruby3.3", "index"),
+            ("index.handler", "java21", "index"),
+        ];
+        for (handler, runtime, expected) in cases {
+            let bytes = zip_inline_source("x", runtime).expect("packaged");
+            let mut archive =
+                zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid archive");
+            assert_eq!(archive.len(), 1);
+            assert_eq!(
+                archive.by_index(0).expect("entry").name().expect("name"),
+                expected,
+                "{handler} on {runtime}"
+            );
+        }
+    }
+
+    /// The same source packages to the same bytes, so `CodeSha256` does not
+    /// change when an update re-packages unchanged inline code. The entry's
+    /// time is pinned rather than the current time.
+    #[test]
+    fn zip_inline_source_is_deterministic() {
+        let bytes = zip_inline_source("x", "python3.12").expect("packaged");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid archive");
+        assert_eq!(
+            archive.by_index(0).expect("entry").last_modified(),
+            Some(zip::DateTime::default())
+        );
     }
 }
