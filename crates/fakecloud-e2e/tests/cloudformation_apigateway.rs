@@ -742,7 +742,8 @@ const VPC_LINK_TEMPLATE: &str = r#"{
     }
   },
   "Outputs": {
-    "LinkId": {"Value": {"Ref": "Link"}}
+    "LinkId": {"Value": {"Ref": "Link"}},
+    "LinkIdAttr": {"Value": {"Fn::GetAtt": ["Link", "VpcLinkId"]}}
   }
 }"#;
 
@@ -780,6 +781,14 @@ async fn cfn_provisions_an_apigateway_vpc_link_and_removes_it_on_delete() {
         .to_string();
     // `Ref` is the VPC link's id, not the logical id.
     assert_ne!(link_id, "Link");
+    // `Fn::GetAtt VpcLinkId` is the same id.
+    let link_id_attr = stack
+        .outputs()
+        .iter()
+        .find(|o| o.output_key() == Some("LinkIdAttr"))
+        .and_then(|o| o.output_value())
+        .expect("LinkIdAttr output");
+    assert_eq!(link_id_attr, link_id);
 
     let link = agw
         .get_vpc_link()

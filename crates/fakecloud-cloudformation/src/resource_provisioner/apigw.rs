@@ -1259,8 +1259,8 @@ impl ResourceProvisioner {
 
     /// `AWS::ApiGateway::VpcLink`: the same record `CreateVpcLink` stores, so an integration naming
     /// the link by `Ref` (its id,
-    /// <https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-apigateway-vpclink.md>,
-    /// fetched 2026-10-21) finds it at request time. `Name` and `TargetArns` are required.
+    /// <https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-apigateway-vpclink.html>,
+    /// fetched 2026-12-02) finds it at request time. `Name` and `TargetArns` are required.
     pub(super) fn create_apigw_vpc_link(
         &self,
         resource: &ResourceDefinition,
@@ -1270,7 +1270,7 @@ impl ResourceProvisioner {
             .get("Name")
             .and_then(|v| v.as_str())
             .ok_or("Name is required")?;
-        let target_arns = vpc_link_target_arns(props).ok_or("TargetArns is required")?;
+        let target_arns = vpc_link_target_arns(props)?;
         let id = apigw_make_id();
         let body = serde_json::json!({
             "id": id,
@@ -1311,7 +1311,7 @@ impl ResourceProvisioner {
             });
         // A link that is no longer there cannot be updated in place.
         current.is_none_or(|current| {
-            vpc_link_target_arns(&new_def.properties).is_none_or(|new| new != current)
+            vpc_link_target_arns(&new_def.properties).map_or(true, |new| new != current)
         })
     }
 
@@ -1991,13 +1991,34 @@ impl ResourceProvisioner {
     }
 }
 
-/// `TargetArns` as strings; `None` when it is missing, not a list, or empty.
-fn vpc_link_target_arns(props: &serde_json::Value) -> Option<Vec<String>> {
-    let arns: Vec<String> = props
-        .get("TargetArns")?
-        .as_array()?
-        .iter()
-        .filter_map(|a| a.as_str().map(str::to_string))
-        .collect();
-    (!arns.is_empty()).then_some(arns)
+/// `TargetArns`, required and typed "Array of String" (resource reference above). A member that
+/// is not a string fails the whole list rather than being dropped, so a link is never created
+/// with only part of the targets the template asked for.
+fn vpc_link_target_arns(props: &serde_json::Value) -> Result<Vec<String>, String> {
+    let arns = props
+        .get("TargetArns")
+        .and_then(|v| v.as_array())
+        .filter(|arns| !arns.is_empty())
+        .ok_or("TargetArns is required")?;
+    arns.iter()
+        .map(|a| {
+            a.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "TargetArns must be a list of strings".to_string())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vpc_link_target_arns_rejects_a_list_with_a_non_string_member() {
+        let props = serde_json::json!({"TargetArns": ["arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/net/a/1", 7]});
+        assert_eq!(
+            vpc_link_target_arns(&props),
+            Err("TargetArns must be a list of strings".to_string())
+        );
+    }
 }
