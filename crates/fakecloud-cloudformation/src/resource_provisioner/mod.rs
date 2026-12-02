@@ -1411,6 +1411,7 @@ mod cognito;
 mod config;
 mod cwlogs;
 mod dynamic_references;
+pub(crate) use dynamic_references::is_resolution_error;
 mod dynamodb;
 mod ec2;
 mod ec2_network;

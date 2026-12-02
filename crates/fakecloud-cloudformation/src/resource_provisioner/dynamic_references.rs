@@ -41,6 +41,24 @@ struct SecretReference<'a> {
     version_id: Option<&'a str>,
 }
 
+/// How CloudFormation's text for a missing `ssm` parameter begins (quoted below).
+const SSM_NOT_FOUND_PREFIX: &str = "Unable to fetch parameters [";
+/// The Secrets Manager error's AWS SDK for Java suffix (quoted below) begins so.
+const SECRETS_MANAGER_SERVICE_TAG: &str = "(Service: AWSSecretsManager; ";
+/// A custom resource's refusal of a secure reference.
+const CUSTOM_SECURE_REFUSAL: &str = "Dynamic references can't be used for secure values (like \
+     those stored in Parameter Store or Secrets Manager) in custom resources.";
+
+/// Whether `message` is one of the failures this module reports. No handler ran
+/// for them, so CloudFormation shows them as they are rather than as a handler's
+/// answer: both quoted AWS texts appear bare in the stack events of their sources.
+pub(crate) fn is_resolution_error(message: &str) -> bool {
+    message.starts_with(SSM_NOT_FOUND_PREFIX)
+        || message.contains(SECRETS_MANAGER_SERVICE_TAG)
+        || message == CUSTOM_SECURE_REFUSAL
+        || (message.starts_with("Secret ") && message.contains(" SecretString"))
+}
+
 impl ResourceProvisioner {
     /// The definition to hand a create or update handler: `resource` with
     /// every dynamic reference replaced by the value it names. A reference may
@@ -65,11 +83,7 @@ impl ResourceProvisioner {
         if is_custom_resource_type(&resource.resource_type)
             && has_secure_reference(&resource.properties)
         {
-            return Err(
-                "Dynamic references can't be used for secure values (like those \
-                 stored in Parameter Store or Secrets Manager) in custom resources."
-                    .to_string(),
-            );
+            return Err(CUSTOM_SECURE_REFUSAL.to_string());
         }
         self.resolve_dynamic_value(&mut resolved.properties)?;
         Ok(resolved)
@@ -157,9 +171,7 @@ impl ResourceProvisioner {
                 // 2026-10-16): "Unable to fetch parameters [/test/param] from
                 // parameter store for this account."
                 let name = key.split(':').next().unwrap_or(key);
-                format!(
-                    "Unable to fetch parameters [{name}] from parameter store for this account."
-                )
+                format!("{SSM_NOT_FOUND_PREFIX}{name}] from parameter store for this account.")
             } else {
                 format!("{}: {}", e.code(), e.message())
             }
@@ -187,7 +199,7 @@ impl ResourceProvisioner {
             // (Service: AWSSecretsManager; Status Code: 400; Error Code:
             // ResourceNotFoundException; Request ID: ...; Proxy: null)"
             format!(
-                "{} (Service: AWSSecretsManager; Status Code: {}; Error Code: {}; Request ID: {}; Proxy: null)",
+                "{} {SECRETS_MANAGER_SERVICE_TAG}Status Code: {}; Error Code: {}; Request ID: {}; Proxy: null)",
                 e.message(),
                 e.status().as_u16(),
                 e.code(),

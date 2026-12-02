@@ -231,6 +231,40 @@ async fn update_stack_resolves_dynamic_references_in_changed_resource() {
         .await
         .unwrap();
     assert_eq!(got.parameter().unwrap().value(), Some("test-password"));
+
+    // "CloudFormation retrieves the secret value only during resource creation
+    // or updates that modify the resource containing the dynamic reference"
+    // (dynamic-references-secretsmanager.html): a changed secret under the same
+    // template is no update, and the resource keeps the value it was given.
+    server
+        .secretsmanager_client()
+        .await
+        .put_secret_value()
+        .secret_id("dynref-db")
+        .secret_string(r#"{"username":"app_user","password":"rotated"}"#)
+        .send()
+        .await
+        .unwrap();
+    let err = cf
+        .update_stack()
+        .stack_name("dynref-up")
+        .template_body(with_value(
+            "{{resolve:secretsmanager:dynref-db:SecretString:password}}",
+        ))
+        .send()
+        .await
+        .expect_err("the same template is no update");
+    assert!(
+        format!("{err:?}").contains("No updates are to be performed"),
+        "{err:?}"
+    );
+    let got = ssm
+        .get_parameter()
+        .name("/out/updated")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.parameter().unwrap().value(), Some("test-password"));
 }
 
 #[tokio::test]
