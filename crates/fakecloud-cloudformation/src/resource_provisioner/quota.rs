@@ -334,18 +334,20 @@ mod tests {
     /// source: a ZIP holding it, so its size is the archive's, not the
     /// source's.
     fn packaged_size(code: &str) -> u64 {
-        fakecloud_lambda::runtime::zip_inline_source(code, "index.handler", "python3.12")
+        fakecloud_lambda::runtime::zip_inline_source(code, "python3.12")
             .expect("package")
             .len() as u64
     }
 
     #[test]
     fn a_refused_publish_to_latest_published_rolls_the_function_back() {
-        // 10 bytes: the 8-byte $LATEST fits, its $LATEST.PUBLISHED copy does not.
+        // Room for one package, in the quota's gigabytes: $LATEST fits, its
+        // $LATEST.PUBLISHED copy does not.
+        let package = packaged_size("eight888");
         let prov = enforcing(fakecloud_core::quota::FixedQuotas::default().with(
             "lambda",
             "L-2ACBD22F",
-            10.5 / (1024.0 * 1024.0 * 1024.0),
+            (package as f64 + 0.5) / (1024.0 * 1024.0 * 1024.0),
         ));
         prov.create_resource(&make_resource(
             "AWS::Lambda::CapacityProvider",

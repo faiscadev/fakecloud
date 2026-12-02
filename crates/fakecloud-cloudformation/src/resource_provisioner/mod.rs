@@ -504,7 +504,7 @@ struct LambdaFunctionProps {
     architectures: Vec<String>,
     /// A real ZIP archive built from the inline `Code.ZipFile` source.
     /// `None` when the caller specified `Code.S3Bucket`/`Code.S3Key` or
-    /// `Code.ImageUri` instead — the create/update path resolves S3
+    /// `Code.ImageUri` instead; the create/update path resolves S3
     /// separately, and those bytes are already an archive.
     code_zip: Option<Vec<u8>>,
     s3_bucket: Option<String>,
@@ -634,13 +634,13 @@ fn parse_lambda_function_props(
     // unzips it on cold start. Storing the bare source instead produced a
     // function that created cleanly, reported a plausible CodeSha256 and
     // CodeSize, and then failed its first invocation with
-    // `ZIP extraction failed: invalid Zip archive: Could not find EOCD` —
+    // `ZIP extraction failed: invalid Zip archive: Could not find EOCD`,
     // which is how CDK's inline `BucketNotificationsHandler` took down
     // every stack that attaches a notification to a bucket.
     let code_zip = code
         .and_then(|c| c.get("ZipFile"))
         .and_then(|v| v.as_str())
-        .map(|source| fakecloud_lambda::runtime::zip_inline_source(source, &handler, &runtime))
+        .map(|source| fakecloud_lambda::runtime::zip_inline_source(source, &runtime))
         .transpose()?;
     let s3_bucket = code
         .and_then(|c| c.get("S3Bucket"))
@@ -4631,7 +4631,7 @@ mod tests {
 
     /// `Code.ZipFile` is source text, and it has to leave this function as a
     /// deployment package: everything downstream unzips `code_zip`. Asserting
-    /// the local-file-header magic is enough to catch the regression — storing
+    /// the local-file-header magic is enough to catch the regression: storing
     /// the bare source produced bytes that only failed later, in the runtime,
     /// on the function's first invocation.
     #[test]
