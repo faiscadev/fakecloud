@@ -1120,3 +1120,107 @@ async fn s3_bucket_endpoint_attributes_follow_region() {
         assert_eq!(outputs.get("Website").copied(), Some(website), "{region}");
     }
 }
+
+/// A custom resource handler that takes a few seconds before it answers
+/// SUCCESS at its ResponseURL, so an execution is observably in progress.
+const SLOW_CUSTOM_RESOURCE_HANDLER: &str = r#"
+import json
+import time
+import urllib.request
+
+def lambda_handler(event, context):
+    time.sleep(5)
+    body = json.dumps({
+        "Status": "SUCCESS",
+        "PhysicalResourceId": "custom-" + event["LogicalResourceId"],
+        "StackId": event["StackId"],
+        "RequestId": event["RequestId"],
+        "LogicalResourceId": event["LogicalResourceId"],
+        "Data": {},
+    }).encode()
+    req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT")
+    req.add_header("Content-Type", "")
+    urllib.request.urlopen(req)
+"#;
+
+async fn change_set_execution_status(cf: &aws_sdk_cloudformation::Client, id: &str) -> String {
+    cf.describe_change_set()
+        .change_set_name(id)
+        .send()
+        .await
+        .unwrap()
+        .execution_status()
+        .map(|s| s.as_str().to_string())
+        .unwrap_or_default()
+}
+
+/// While a change set runs, DescribeChangeSet reports `EXECUTE_IN_PROGRESS`,
+/// not `AVAILABLE` ("If the change set execution status is AVAILABLE, you can
+/// execute the change set", API_DescribeChangeSet, checked 2026-12-01), then
+/// `EXECUTE_COMPLETE` once the stack is.
+#[tokio::test]
+async fn change_set_reports_execute_in_progress_while_it_runs() {
+    if !require_docker_or_skip("change_set_reports_execute_in_progress_while_it_runs") {
+        return;
+    }
+    use aws_sdk_cloudformation::types::ChangeSetType;
+    use aws_sdk_lambda::primitives::Blob;
+    use aws_sdk_lambda::types::{FunctionCode, Runtime};
+
+    let server = TestServer::start().await;
+    let cf = server.cloudformation_client().await;
+    let lambda = server.lambda_client().await;
+    let zip = make_zip(&[(
+        "lambda_function.py",
+        SLOW_CUSTOM_RESOURCE_HANDLER.as_bytes(),
+    )]);
+    lambda
+        .create_function()
+        .function_name("cf-slow-handler")
+        .runtime(Runtime::Python312)
+        // Past the 3s default, which would cut the handler off mid-sleep.
+        .timeout(30)
+        .role("arn:aws:iam::123456789012:role/lambda-role")
+        .handler("lambda_function.lambda_handler")
+        .code(FunctionCode::builder().zip_file(Blob::new(zip)).build())
+        .send()
+        .await
+        .unwrap();
+    let template = serde_json::json!({
+        "Resources": {
+            "Slow": {
+                "Type": "Custom::Thing",
+                "Properties": {
+                    "ServiceToken": "arn:aws:lambda:us-east-1:123456789012:function:cf-slow-handler"
+                }
+            }
+        }
+    });
+    let cs = cf
+        .create_change_set()
+        .stack_name("cs-execute-in-progress")
+        .change_set_name("cs1")
+        .change_set_type(ChangeSetType::Create)
+        .template_body(template.to_string())
+        .send()
+        .await
+        .unwrap();
+    let id = cs.id().unwrap().to_string();
+    assert_eq!(change_set_execution_status(&cf, &id).await, "AVAILABLE");
+
+    cf.execute_change_set()
+        .change_set_name(&id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        change_set_execution_status(&cf, &id).await,
+        "EXECUTE_IN_PROGRESS"
+    );
+
+    wait_for_stack_status(&cf, "cs-execute-in-progress", "CREATE_COMPLETE").await;
+    assert_eq!(
+        change_set_execution_status(&cf, &id).await,
+        "EXECUTE_COMPLETE"
+    );
+}

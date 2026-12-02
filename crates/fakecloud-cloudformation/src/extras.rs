@@ -227,7 +227,7 @@ fn change_set_on_stack(v: &Value, stack: &str) -> bool {
 /// Executing a change set invalidates every other change set on the same
 /// stack, since they were computed against the template it just replaced, so
 /// CloudFormation deletes them. The executed one stays, `EXECUTE_COMPLETE`.
-fn retire_sibling_change_sets(
+pub(crate) fn retire_sibling_change_sets(
     change_sets: &mut BTreeMap<String, Value>,
     executed: &str,
     stack_id: &str,
@@ -375,6 +375,24 @@ pub(crate) fn parse_s3_url(url: &str) -> Option<(String, String)> {
 }
 
 impl CloudFormationService {
+    /// Mark an accepted change set `EXECUTE_IN_PROGRESS` unless its execution
+    /// already recorded an outcome.
+    fn mark_change_set_executing(&self, account_id: &str, region: &str, change_set_id: &str) {
+        let mut accounts = self.state.write();
+        let Some(state) = accounts.regional_get_mut(account_id, region) else {
+            return;
+        };
+        if let Some(e) = state
+            .extras
+            .get_mut("change_sets")
+            .and_then(|m| m.get_mut(change_set_id))
+        {
+            if e["ExecutionStatus"] == "AVAILABLE" {
+                e["ExecutionStatus"] = json!("EXECUTE_IN_PROGRESS");
+            }
+        }
+    }
+
     /// Mark a finished change set and record its hook results.
     #[allow(clippy::too_many_arguments)]
     fn record_change_set_execution(
@@ -1666,11 +1684,12 @@ impl CloudFormationService {
                 // accepted, the stack rolls back, and DescribeStackEvents tells
                 // why, as on AWS.
                 let recording = self.clone();
-                let (record_account, record_region, record_stack, record_name) = (
+                let (record_account, record_region, record_stack, record_name, record_cs) = (
                     aid.clone(),
                     req.region.clone(),
                     found_stack_id.clone(),
                     stack_name_owned.clone(),
+                    cs_id.clone(),
                 );
                 self.run_stack_update(
                     update,
@@ -1678,7 +1697,7 @@ impl CloudFormationService {
                         recording.record_change_set_execution(
                             &record_account,
                             &record_region,
-                            &cs_id,
+                            &record_cs,
                             &record_stack,
                             &record_name,
                             &cs_hooks,
@@ -1689,6 +1708,12 @@ impl CloudFormationService {
                 .map_err(|message| {
                     AwsServiceError::aws_error(StatusCode::BAD_REQUEST, "ValidationError", message)
                 })?;
+                // A run that goes on in the background (a stack with custom
+                // resources) is `EXECUTE_IN_PROGRESS` until it settles; AWS
+                // keeps `AVAILABLE` for a change set that can still be executed
+                // (API_DescribeChangeSet, checked 2026-12-01). An inline run has
+                // already recorded its outcome, which this leaves alone.
+                self.mark_change_set_executing(&aid, &region, &cs_id);
 
                 Ok(xml_response("ExecuteChangeSet", String::new(), &rid))
             }
