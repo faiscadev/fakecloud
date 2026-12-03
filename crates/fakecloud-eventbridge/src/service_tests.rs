@@ -639,6 +639,35 @@ fn id_field_is_matchable() {
 // ---- InputTransformer reserved variables (M2) ----
 
 #[test]
+fn input_transformer_quotes_string_values_in_json_templates() {
+    let event = json!({
+        "resources": ["arn:aws:ec2:us-east-1:123456789012:instance/i-0123456789"],
+        "detail": {"instance-id": "i-0123456789", "state": "RUNNING", "count": 2},
+    });
+    let transformer = json!({
+        "InputPathsMap": {
+            "instance": "$.detail.instance-id",
+            "state": "$.detail.state",
+            "count": "$.detail.count",
+            "resource": "$.resources[0]",
+        },
+        "InputTemplate": "{\"instance\" : <instance>, \"state\": <state>, \"count\": <count>, \"note\": \"<state> now\", \"resource\": <resource>}"
+    });
+    let out = apply_input_transformer(&transformer, &event, None);
+    let parsed: Value = serde_json::from_str(&out).expect("valid JSON");
+    assert_eq!(
+        parsed,
+        json!({
+            "instance": "i-0123456789",
+            "state": "RUNNING",
+            "count": 2,
+            "note": "RUNNING now",
+            "resource": "arn:aws:ec2:us-east-1:123456789012:instance/i-0123456789",
+        })
+    );
+}
+
+#[test]
 fn input_transformer_resolves_reserved_variables() {
     let event = json!({
         "id": "evt-1",
