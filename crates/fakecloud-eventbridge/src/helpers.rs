@@ -607,7 +607,8 @@ fn validate_numeric_matcher(numeric: &Value, path: &str) -> Result<(), AwsServic
     Ok(())
 }
 
-/// Resolve a simple JSON path like `$.detail.name` against an event JSON value.
+/// Resolve a simple JSON path like `$.detail.name` or `$.resources[0]`
+/// against an event JSON value.
 pub(crate) fn resolve_json_path(event: &Value, path: &str) -> Option<Value> {
     let path = path.strip_prefix('$').unwrap_or(path);
     let mut current = event;
@@ -615,9 +616,60 @@ pub(crate) fn resolve_json_path(event: &Value, path: &str) -> Option<Value> {
         if segment.is_empty() {
             continue;
         }
-        current = current.get(segment)?;
+        let (name, mut indexes) = segment.split_at(segment.find('[').unwrap_or(segment.len()));
+        if !name.is_empty() {
+            current = current.get(name)?;
+        }
+        while let Some(rest) = indexes.strip_prefix('[') {
+            let end = rest.find(']')?;
+            current = current.get(rest[..end].parse::<usize>().ok()?)?;
+            indexes = &rest[end + 1..];
+        }
+        if !indexes.is_empty() {
+            return None;
+        }
     }
     Some(current.clone())
+}
+
+/// Replace `<var>` placeholders. In a JSON template, a string value whose
+/// placeholder is not already inside quotes is written as a JSON string, as
+/// EventBridge does, so the output stays valid JSON.
+fn substitute_placeholders(template: &str, resolved: &HashMap<String, Value>) -> String {
+    let trimmed = template.trim_start();
+    let json_template = trimmed.starts_with('{') || trimmed.starts_with('[');
+    let mut out = String::with_capacity(template.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut rest = template;
+    while let Some(c) = rest.chars().next() {
+        if c == '<' {
+            if let Some((var_name, val)) = rest[1..]
+                .find('>')
+                .and_then(|end| resolved.get_key_value(&rest[1..=end]))
+            {
+                match val {
+                    Value::String(s) if json_template && !in_string => {
+                        out.push_str(&Value::String(s.clone()).to_string())
+                    }
+                    Value::String(s) => out.push_str(s),
+                    other => out.push_str(&other.to_string()),
+                }
+                rest = &rest[var_name.len() + 2..];
+                continue;
+            }
+        }
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && in_string {
+            escaped = true;
+        } else if c == '"' {
+            in_string = !in_string;
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// Apply an EventBridge InputTransformer to an event.
@@ -653,16 +705,7 @@ pub(crate) fn apply_input_transformer(
         }
     }
 
-    // Replace <varName> placeholders in template
-    let mut result = template;
-    for (var_name, val) in &resolved {
-        let placeholder = format!("<{var_name}>");
-        let replacement = match val {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        result = result.replace(&placeholder, &replacement);
-    }
+    let mut result = substitute_placeholders(&template, &resolved);
 
     // Resolve EventBridge's predefined reserved variables.
     if result.contains("<aws.events.event.json>") {
