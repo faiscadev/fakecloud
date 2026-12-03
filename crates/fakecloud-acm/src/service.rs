@@ -1983,17 +1983,20 @@ fn synth_domain_validation(
         .iter()
         .map(|d| match method {
             "DNS" => {
-                let token = synth_dns_token(d);
+                // Strip leading "*." so example.com and *.example.com produce
+                // the identical CNAME Name and Value, matching AWS ACM parity.
+                let base_domain = d.strip_prefix("*.").unwrap_or(d);
+                let token = synth_dns_token(base_domain);
                 DomainValidation {
                     domain_name: d.clone(),
                     validation_status: "PENDING_VALIDATION".to_string(),
                     validation_method: "DNS".to_string(),
                     resource_record_name: Some(format!("_{token}.{d}.")),
+                    resource_record_name: Some(format!("_{token}.{base_domain}.")),
                     resource_record_type: Some("CNAME".to_string()),
                     resource_record_value: Some(format!("_{token}.acm-validations.aws.")),
                     http_redirect_from: None,
                     http_redirect_to: None,
-                    validation_domain: None,
                 }
             }
             "HTTP" => {
