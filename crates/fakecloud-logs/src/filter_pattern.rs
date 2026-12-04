@@ -5,6 +5,8 @@
 //! - Quoted phrase: substring match of the literal text inside the quotes.
 //! - Plain string (single token): substring match.
 //! - Space-separated terms: AND match (all terms must appear in the message).
+//!   `?term` terms are OR'ed (at least one must appear) and `-term` excludes
+//!   messages that contain it.
 //! - JSON pattern `{ <expr> }`: parses the message as JSON, evaluates a
 //!   boolean expression with `=`, `!=`, `>`, `<`, `>=`, `<=`, `&&`, `||`.
 //!
@@ -52,7 +54,25 @@ pub fn matches(pattern: &str, message: &str) -> bool {
     if terms.is_empty() {
         return true;
     }
-    terms.iter().all(|t| message.contains(t.as_str()))
+    terms_match(&terms, message)
+}
+
+/// Plain terms must all appear, at least one `?term` must appear when there
+/// are any, and no `-term` may appear.
+fn terms_match(terms: &[String], message: &str) -> bool {
+    let mut any_of = Vec::new();
+    for term in terms {
+        if let Some(t) = term.strip_prefix('?').filter(|t| !t.is_empty()) {
+            any_of.push(t);
+        } else if let Some(t) = term.strip_prefix('-').filter(|t| !t.is_empty()) {
+            if message.contains(t) {
+                return false;
+            }
+        } else if !message.contains(term.as_str()) {
+            return false;
+        }
+    }
+    any_of.is_empty() || any_of.iter().any(|t| message.contains(t))
 }
 
 /// Resolve the literal `MetricValue` from a metric filter transformation.
@@ -427,6 +447,20 @@ mod tests {
         assert!(matches("ERROR DATABASE", "ERROR: DATABASE down"));
         assert!(!matches("ERROR DATABASE", "ERROR: cache miss"));
         assert!(!matches("ERROR DATABASE", "INFO: DATABASE healthy"));
+    }
+
+    #[test]
+    fn question_mark_terms_match_any() {
+        assert!(matches("?ERROR ?WARN", "ERROR db down"));
+        assert!(matches("?ERROR ?WARN", "WARN slow"));
+        assert!(!matches("?ERROR ?WARN", "INFO ok"));
+    }
+
+    #[test]
+    fn minus_term_excludes() {
+        assert!(matches("ERROR -healthcheck", "ERROR db down"));
+        assert!(!matches("ERROR -healthcheck", "ERROR healthcheck failed"));
+        assert!(!matches("ERROR -healthcheck", "INFO ok"));
     }
 
     #[test]
