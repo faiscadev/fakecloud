@@ -1653,6 +1653,20 @@ mod tests {
     }
 
     #[test]
+    fn filter_pattern_or_and_exclude_terms() {
+        assert!(matches_filter_pattern("?ERROR ?WARN", "WARN slow"));
+        assert!(!matches_filter_pattern("?ERROR ?WARN", "INFO ok"));
+        assert!(matches_filter_pattern(
+            "ERROR -healthcheck",
+            "ERROR db down"
+        ));
+        assert!(!matches_filter_pattern(
+            "ERROR -healthcheck",
+            "ERROR healthcheck failed"
+        ));
+    }
+
+    #[test]
     fn filter_pattern_quoted_exact_phrase() {
         assert!(matches_filter_pattern(
             "\"error occurred\"",

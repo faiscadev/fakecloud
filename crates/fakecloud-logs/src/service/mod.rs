@@ -605,7 +605,8 @@ pub(crate) fn paginate_offset<T: Clone>(
 /// Rules:
 /// - Empty pattern or patterns starting with `{` (JSON patterns) match everything
 /// - Quoted string `"foo bar"` matches the exact substring
-/// - Multiple unquoted words `foo bar` means ALL words must appear anywhere in the message
+/// - Multiple unquoted words `foo bar` means ALL words must appear anywhere in the message,
+///   `?foo ?bar` means ANY, and `-foo` excludes messages containing `foo`
 /// - Single unquoted word `foo` is a simple substring match
 fn matches_filter_pattern(pattern: &str, message: &str) -> bool {
     let pattern = pattern.trim();
@@ -630,56 +631,8 @@ fn matches_filter_pattern(pattern: &str, message: &str) -> bool {
         return message.contains(&unescaped);
     }
 
-    // Multiple words: all must be present (AND semantics)
-    let terms = parse_filter_terms(pattern);
-    terms.iter().all(|term| message.contains(term.as_str()))
-}
-
-/// Parse filter pattern terms, respecting quoted strings as single terms.
-fn parse_filter_terms(pattern: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    let mut chars = pattern.chars().peekable();
-
-    while chars.peek().is_some() {
-        // Skip whitespace
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-
-        if chars.peek().is_none() {
-            break;
-        }
-
-        if chars.peek() == Some(&'"') {
-            // Quoted term
-            chars.next(); // consume opening quote
-            let mut term = String::new();
-            loop {
-                match chars.next() {
-                    Some('\\') => {
-                        if let Some(c) = chars.next() {
-                            term.push(c);
-                        }
-                    }
-                    Some('"') => break,
-                    Some(c) => term.push(c),
-                    None => break,
-                }
-            }
-            terms.push(term);
-        } else {
-            // Unquoted term
-            let mut term = String::new();
-            while chars.peek().is_some_and(|c| !c.is_whitespace()) {
-                term.push(chars.next().unwrap());
-            }
-            if !term.is_empty() {
-                terms.push(term);
-            }
-        }
-    }
-
-    terms
+    // Terms: AND, with `?term` (OR) and `-term` (exclude)
+    crate::filter_pattern::matches(pattern, message)
 }
 
 #[cfg(test)]
