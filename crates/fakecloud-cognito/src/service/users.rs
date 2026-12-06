@@ -1415,11 +1415,12 @@ impl CognitoService {
             // SECRET_HASH (matches the SignUp + InitiateAuth checks).
             crate::service::validate_secret_hash(client, body["SecretHash"].as_str(), username)?;
             let pool_id = client.user_pool_id.clone();
+            let username = crate::service::resolve_alias_username(state, &pool_id, username);
 
             let user = state
                 .users
                 .get_mut(&pool_id)
-                .and_then(|users| users.get_mut(username))
+                .and_then(|users| users.get_mut(&username))
                 .ok_or_else(|| {
                     AwsServiceError::aws_error(
                         StatusCode::BAD_REQUEST,
@@ -1506,7 +1507,7 @@ fn desired_delivery_mediums(body: &serde_json::Value) -> Vec<String> {
 /// to. Emails (containing `@`) map to `email`, `+`-prefixed values to
 /// `phone_number`, when those are configured; otherwise the first configured
 /// attribute wins.
-fn pick_alias_attribute(username_attributes: &[String], value: &str) -> String {
+pub(super) fn pick_alias_attribute(username_attributes: &[String], value: &str) -> String {
     let has = |name: &str| username_attributes.iter().any(|a| a == name);
     if value.contains('@') && has("email") {
         "email".to_string()

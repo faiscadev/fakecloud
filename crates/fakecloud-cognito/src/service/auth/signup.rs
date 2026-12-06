@@ -19,7 +19,7 @@ impl CognitoService {
                 )
             })?;
 
-        let (pool_id, sub, user, region, account_id, sign_up_event_id) = {
+        let (pool_id, sub, username, user, region, account_id, sign_up_event_id) = {
             let mut accounts = self.state.write();
             let state = accounts.get_or_create(&req.account_id);
 
@@ -47,9 +47,40 @@ impl CognitoService {
             })?;
             validate_password(password, &pool.policies.password_policy)?;
 
+            // Pools with UsernameAttributes (email / phone_number) sign users
+            // up by that value, like AdminCreateUser: it is stored as the alias
+            // attribute and the user gets a generated username (the sub, as on
+            // AWS).
+            let alias_attr = pool
+                .username_attributes
+                .as_deref()
+                .filter(|attrs| !attrs.is_empty())
+                .map(|attrs| crate::service::users::pick_alias_attribute(attrs, username));
+
+            let now = Utc::now();
+            let sub = Uuid::new_v4().to_string();
+            let stored_username = if alias_attr.is_some() {
+                sub.clone()
+            } else {
+                username.to_string()
+            };
+
             // Check username unique
             let pool_users = state.users.entry(pool_id.clone()).or_default();
-            if pool_users.contains_key(username) {
+            if let Some(ref attr) = alias_attr {
+                let taken = pool_users.values().any(|u| {
+                    u.attributes
+                        .iter()
+                        .any(|a| &a.name == attr && a.value == username)
+                });
+                if taken {
+                    return Err(AwsServiceError::aws_error(
+                        StatusCode::BAD_REQUEST,
+                        "UsernameExistsException",
+                        "An account with the given email already exists.",
+                    ));
+                }
+            } else if pool_users.contains_key(username) {
                 return Err(AwsServiceError::aws_error(
                     StatusCode::BAD_REQUEST,
                     "UsernameExistsException",
@@ -57,10 +88,18 @@ impl CognitoService {
                 ));
             }
 
-            let now = Utc::now();
-            let sub = Uuid::new_v4().to_string();
-
             let mut attributes = parse_user_attributes(&body["UserAttributes"]);
+
+            if let Some(ref attr) = alias_attr {
+                if let Some(existing) = attributes.iter_mut().find(|a| &a.name == attr) {
+                    existing.value = username.to_string();
+                } else {
+                    attributes.push(UserAttribute {
+                        name: attr.clone(),
+                        value: username.to_string(),
+                    });
+                }
+            }
 
             // Ensure sub attribute
             if !attributes.iter().any(|a| a.name == "sub") {
@@ -71,7 +110,7 @@ impl CognitoService {
             }
 
             let user = crate::state::User {
-                username: username.to_string(),
+                username: stored_username.clone(),
                 sub: sub.clone(),
                 attributes,
                 enabled: true,
@@ -90,7 +129,7 @@ impl CognitoService {
                 mfa_options: Vec::new(),
             };
 
-            pool_users.insert(username.to_string(), user.clone());
+            pool_users.insert(stored_username.clone(), user.clone());
 
             let region = state.region.clone();
             let account_id = state.account_id.clone();
@@ -99,7 +138,7 @@ impl CognitoService {
             state.auth_events.push(AuthEvent {
                 event_id: sign_up_event_id.clone(),
                 event_type: "SIGN_UP".to_string(),
-                username: username.to_string(),
+                username: stored_username.clone(),
                 user_pool_id: pool_id.clone(),
                 client_id: Some(client_id.to_string()),
                 timestamp: Utc::now(),
@@ -107,7 +146,15 @@ impl CognitoService {
                 feedback_value: None,
             });
 
-            (pool_id, sub, user, region, account_id, sign_up_event_id)
+            (
+                pool_id,
+                sub,
+                stored_username,
+                user,
+                region,
+                account_id,
+                sign_up_event_id,
+            )
         };
 
         // PreSignUp_SignUp trigger (synchronous — response can auto-confirm)
@@ -120,7 +167,7 @@ impl CognitoService {
                     TriggerSource::PreSignUpSignUp,
                     &pool_id,
                     Some(client_id),
-                    username,
+                    &username,
                     &triggers::collect_user_attributes(&user),
                     &region,
                     &account_id,
@@ -132,7 +179,7 @@ impl CognitoService {
                     let mut accounts = self.state.write();
                     let state = accounts.get_or_create(&req.account_id);
                     if let Some(users) = state.users.get_mut(&pool_id) {
-                        users.remove(username);
+                        users.remove(&username);
                     }
                     state.auth_events.retain(|e| e.event_id != sign_up_event_id);
                 }
@@ -150,7 +197,7 @@ impl CognitoService {
             if let Some(u) = state
                 .users
                 .get_mut(&pool_id)
-                .and_then(|users| users.get_mut(username))
+                .and_then(|users| users.get_mut(&username))
             {
                 u.user_status = user_status::CONFIRMED.to_string();
                 u.user_last_modified_date = Utc::now();
@@ -165,7 +212,7 @@ impl CognitoService {
                 let attrs = if let Some(u) = state
                     .users
                     .get_mut(&pool_id)
-                    .and_then(|users| users.get_mut(username))
+                    .and_then(|users| users.get_mut(&username))
                 {
                     u.confirmation_code = Some(code.clone());
                     u.attributes.clone()
@@ -182,7 +229,7 @@ impl CognitoService {
                 self.dispatch_verification_email(
                     &pool_id,
                     Some(client_id),
-                    username,
+                    &username,
                     &user_attrs,
                     &email,
                     &code,
@@ -219,7 +266,7 @@ impl CognitoService {
             ));
         }
 
-        let (pool_id, user_attrs, region, account_id) = {
+        let (pool_id, username, user_attrs, region, account_id) = {
             let mut accounts = self.state.write();
             let state = accounts.get_or_create(&req.account_id);
 
@@ -236,11 +283,12 @@ impl CognitoService {
             let pool_id = client.user_pool_id.clone();
             let masks_existence =
                 client.prevent_user_existence_errors.as_deref() == Some("ENABLED");
+            let username = crate::service::resolve_alias_username(state, &pool_id, username);
 
             let user = match state
                 .users
                 .get_mut(&pool_id)
-                .and_then(|users| users.get_mut(username))
+                .and_then(|users| users.get_mut(&username))
             {
                 Some(u) => u,
                 None => {
@@ -284,7 +332,7 @@ impl CognitoService {
             let user_attrs = triggers::collect_user_attributes(user);
             let region = state.region.clone();
             let account_id = state.account_id.clone();
-            (pool_id, user_attrs, region, account_id)
+            (pool_id, username, user_attrs, region, account_id)
         };
 
         // PostConfirmation_ConfirmSignUp trigger
@@ -298,7 +346,7 @@ impl CognitoService {
                     TriggerSource::PostConfirmationConfirmSignUp,
                     &pool_id,
                     Some(client_id),
-                    username,
+                    &username,
                     &user_attrs,
                     &region,
                     &account_id,

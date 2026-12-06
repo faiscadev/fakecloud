@@ -123,6 +123,7 @@ impl CognitoService {
             let pool_id = client.user_pool_id.clone();
             let masks_existence =
                 client.prevent_user_existence_errors.as_deref() == Some("ENABLED");
+            let username = &crate::service::resolve_alias_username(state, &pool_id, username);
 
             let user = match state
                 .users
@@ -252,6 +253,7 @@ impl CognitoService {
         crate::service::validate_secret_hash(client, body["SecretHash"].as_str(), username)?;
         let pool_id = client.user_pool_id.clone();
         let masks_existence = client.prevent_user_existence_errors.as_deref() == Some("ENABLED");
+        let username = &crate::service::resolve_alias_username(state, &pool_id, username);
 
         // Validate password against pool policy
         let password_policy = state
