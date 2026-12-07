@@ -3948,6 +3948,59 @@ fn sign_up_duplicate_username() {
     assert_eq!(err.code(), "UsernameExistsException");
 }
 
+#[test]
+fn sign_up_with_username_attributes_uses_generated_username() {
+    let (svc, state) = make_svc();
+    let resp = block_on(svc.create_user_pool(&make_req(
+        "CreateUserPool",
+        &json!({"PoolName": "emailpool", "UsernameAttributes": ["email"]}).to_string(),
+    )))
+    .unwrap();
+    let pool_id = resp_json(&resp)["UserPool"]["Id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let client_id = create_client(&svc, &pool_id);
+
+    block_on(svc.admin_create_user(&make_req(
+        "AdminCreateUser",
+        &json!({"UserPoolId": pool_id, "Username": "bob@example.com"}).to_string(),
+    )))
+    .unwrap();
+
+    let sign_up = |email: &str| {
+        let body = json!({"ClientId": client_id, "Username": email, "Password": "MyPass1!"});
+        block_on(svc.sign_up(&make_req("SignUp", &body.to_string())))
+    };
+    let sub = resp_json(&sign_up("alice@example.com").unwrap())["UserSub"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let body = json!({"UserPoolId": pool_id, "Username": "alice@example.com"});
+    let resp = svc
+        .admin_get_user(&make_req("AdminGetUser", &body.to_string()))
+        .unwrap();
+    assert_eq!(resp_json(&resp)["Username"], sub.as_str());
+
+    // ConfirmSignUp by the email reaches the user.
+    let code = state.read().get("123456789012").unwrap().users[&pool_id][&sub]
+        .confirmation_code
+        .clone()
+        .unwrap();
+    let body =
+        json!({"ClientId": client_id, "Username": "alice@example.com", "ConfirmationCode": code});
+    block_on(svc.confirm_sign_up(&make_req("ConfirmSignUp", &body.to_string()))).unwrap();
+
+    // ForgotPassword by the email reaches the user too.
+    let body = json!({"ClientId": client_id, "Username": "alice@example.com"});
+    block_on(svc.forgot_password(&make_req("ForgotPassword", &body.to_string()))).unwrap();
+
+    // An email another user already has is refused.
+    let err = expect_err(sign_up("bob@example.com"));
+    assert_eq!(err.code(), "UsernameExistsException");
+}
+
 // ── AdminConfirmSignUp ──
 
 #[test]
