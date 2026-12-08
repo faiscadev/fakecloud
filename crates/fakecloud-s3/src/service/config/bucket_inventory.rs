@@ -43,7 +43,7 @@ impl S3Service {
         if crate::logging::eager_delivery_enabled() {
             inventory::generate_inventory_report(&self.state, Some(&*self.store), bucket, &inv_id);
         }
-        Ok(empty_response(StatusCode::OK))
+        Ok(empty_response(StatusCode::NO_CONTENT))
     }
 
     pub(crate) fn get_bucket_inventory(
