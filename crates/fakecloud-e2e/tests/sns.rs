@@ -303,6 +303,85 @@ async fn sns_subscribe_rejects_unknown_protocol() {
     assert!(subs.subscriptions().is_empty());
 }
 
+/// A repeat Subscribe names the existing subscription whatever the case of
+/// its protocol, and AWS refuses one whose attributes would change it.
+#[tokio::test]
+async fn sns_resubscribe_matches_protocol_case_and_refuses_different_attributes() {
+    let server = TestServer::start().await;
+    let sns = server.sns_client().await;
+    let topic_arn = sns
+        .create_topic()
+        .name("resub-topic")
+        .send()
+        .await
+        .unwrap()
+        .topic_arn()
+        .unwrap()
+        .to_string();
+    let queue_arn = "arn:aws:sqs:us-east-1:123456789012:resub-queue";
+
+    let first = sns
+        .subscribe()
+        .topic_arn(&topic_arn)
+        .protocol("sqs")
+        .endpoint(queue_arn)
+        .attributes("RawMessageDelivery", "true")
+        .send()
+        .await
+        .unwrap()
+        .subscription_arn()
+        .unwrap()
+        .to_string();
+    let again = sns
+        .subscribe()
+        .topic_arn(&topic_arn)
+        .protocol("SQS")
+        .endpoint(queue_arn)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.subscription_arn(), Some(first.as_str()));
+
+    let err = sns
+        .subscribe()
+        .topic_arn(&topic_arn)
+        .protocol("sqs")
+        .endpoint(queue_arn)
+        .attributes("RawMessageDelivery", "false")
+        .send()
+        .await
+        .expect_err("a repeat with different attributes must be refused");
+    let err = err.into_service_error();
+    assert_eq!(err.meta().code(), Some("InvalidParameter"));
+    assert_eq!(
+        err.meta().message(),
+        Some("Invalid parameter: Attributes Reason: Subscription already exists with different attributes")
+    );
+
+    let subs = sns
+        .list_subscriptions_by_topic()
+        .topic_arn(&topic_arn)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(subs.subscriptions().len(), 1);
+    assert_eq!(subs.subscriptions()[0].protocol(), Some("sqs"));
+    let attrs = sns
+        .get_subscription_attributes()
+        .subscription_arn(&first)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        attrs
+            .attributes()
+            .unwrap()
+            .get("RawMessageDelivery")
+            .map(String::as_str),
+        Some("true")
+    );
+}
+
 /// An SQS subscriber whose target queue is gone must route the notification to
 /// the subscription's RedrivePolicy DLQ instead of silently dropping it — the
 /// DLQ was previously honored for HTTP subscribers only.

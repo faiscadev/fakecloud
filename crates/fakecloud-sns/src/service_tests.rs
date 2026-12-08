@@ -459,6 +459,28 @@ fn iam_condition_keys_for_subscribe_populates_protocol_and_endpoint() {
 }
 
 #[test]
+fn iam_condition_keys_for_subscribe_see_the_protocol_in_lower_case() {
+    // Subscribe accepts "HTTPS" as "https", so a condition on sns:Protocol
+    // must not be sidestepped by changing its case.
+    let (svc, _state) = make_sns();
+    let req = sns_request(
+        "Subscribe",
+        vec![
+            ("TopicArn", "arn:aws:sns:us-east-1:123456789012:t"),
+            ("Protocol", "HTTPS"),
+            ("Endpoint", "https://example.com/hook"),
+        ],
+    );
+    let action = fakecloud_core::auth::IamAction {
+        service: "sns",
+        action: "Subscribe",
+        resource: "arn:aws:sns:us-east-1:123456789012:t".to_string(),
+    };
+    let keys = svc.iam_condition_keys_for(&req, &action);
+    assert_eq!(keys.get("sns:protocol"), Some(&vec!["https".to_string()]));
+}
+
+#[test]
 fn iam_condition_keys_for_subscribe_omits_missing_fields() {
     let (svc, _state) = make_sns();
     let req = sns_request(
@@ -542,6 +564,158 @@ fn subscribe_duplicate_returns_existing_arn() {
 
     // Both should return same subscription ARN
     assert_eq!(body1, body2, "Duplicate subscribe should return same ARN");
+}
+
+fn subscription_arn_from(result: &Result<AwsResponse, AwsServiceError>) -> String {
+    let body = response_body(result);
+    let start = body.find("<SubscriptionArn>").unwrap() + "<SubscriptionArn>".len();
+    let end = body[start..].find("</SubscriptionArn>").unwrap() + start;
+    body[start..end].to_string()
+}
+
+#[test]
+fn subscribe_matches_the_protocol_case_insensitively() {
+    let (svc, state) = make_sns();
+    assert_ok(&svc.create_topic(&sns_request("CreateTopic", vec![("Name", "case-topic")])));
+    let topic_arn = "arn:aws:sns:us-east-1:123456789012:case-topic";
+    let queue_arn = "arn:aws:sqs:us-east-1:123456789012:case-queue";
+
+    let first = svc.subscribe(&sns_request(
+        "Subscribe",
+        vec![
+            ("TopicArn", topic_arn),
+            ("Protocol", "SQS"),
+            ("Endpoint", queue_arn),
+        ],
+    ));
+    assert_ok(&first);
+    let again = svc.subscribe(&sns_request(
+        "Subscribe",
+        vec![
+            ("TopicArn", topic_arn),
+            ("Protocol", "sqs"),
+            ("Endpoint", queue_arn),
+        ],
+    ));
+    assert_ok(&again);
+    assert_eq!(subscription_arn_from(&first), subscription_arn_from(&again));
+
+    let s = state.read();
+    let subs: Vec<_> = s
+        .default_regional()
+        .unwrap()
+        .subscriptions
+        .values()
+        .collect();
+    assert_eq!(subs.len(), 1, "both calls name one subscription");
+    assert_eq!(
+        subs[0].protocol, "sqs",
+        "the protocol is stored in lower case"
+    );
+}
+
+#[test]
+fn subscribe_refuses_a_repeat_with_different_attributes() {
+    let (svc, state) = make_sns();
+    assert_ok(&svc.create_topic(&sns_request("CreateTopic", vec![("Name", "attr-topic")])));
+    let topic_arn = "arn:aws:sns:us-east-1:123456789012:attr-topic";
+    let raw_queue = "arn:aws:sqs:us-east-1:123456789012:raw-queue";
+    let plain_queue = "arn:aws:sqs:us-east-1:123456789012:plain-queue";
+    let subscribe = |endpoint: &str, attrs: &[(&str, &str)]| {
+        let mut params = vec![
+            ("TopicArn", topic_arn),
+            ("Protocol", "sqs"),
+            ("Endpoint", endpoint),
+        ];
+        let keys: Vec<String> = (1..=attrs.len())
+            .map(|i| format!("Attributes.entry.{i}.key"))
+            .collect();
+        let values: Vec<String> = (1..=attrs.len())
+            .map(|i| format!("Attributes.entry.{i}.value"))
+            .collect();
+        for (i, (key, value)) in attrs.iter().enumerate() {
+            params.push((keys[i].as_str(), *key));
+            params.push((values[i].as_str(), *value));
+        }
+        svc.subscribe(&sns_request("Subscribe", params))
+    };
+    let different = "Invalid parameter: Attributes Reason: Subscription already exists with different attributes";
+
+    let raw = subscribe(raw_queue, &[("RawMessageDelivery", "true")]);
+    assert_ok(&raw);
+    let raw_arn = subscription_arn_from(&raw);
+
+    let err = subscribe(raw_queue, &[("RawMessageDelivery", "false")])
+        .err()
+        .expect("a repeat that changes an attribute is refused");
+    assert_eq!(err.code(), "InvalidParameter");
+    assert_eq!(err.message(), different);
+    {
+        let s = state.read();
+        let regional = s.default_regional().unwrap();
+        assert_eq!(regional.subscriptions.len(), 1);
+        assert_eq!(
+            regional.subscriptions[&raw_arn]
+                .attributes
+                .get("RawMessageDelivery"),
+            Some(&"true".to_string()),
+            "the refused repeat leaves the subscription as it was"
+        );
+    }
+
+    // The same attributes, or none, return the existing subscription.
+    let same = subscribe(raw_queue, &[("RawMessageDelivery", "true")]);
+    assert_ok(&same);
+    assert_eq!(subscription_arn_from(&same), raw_arn);
+    let omitted = subscribe(raw_queue, &[]);
+    assert_ok(&omitted);
+    assert_eq!(subscription_arn_from(&omitted), raw_arn);
+
+    // RawMessageDelivery is "false" until set, so asking for that is no change.
+    let plain = subscribe(plain_queue, &[]);
+    assert_ok(&plain);
+    let plain_arn = subscription_arn_from(&plain);
+    let unchanged = subscribe(plain_queue, &[("RawMessageDelivery", "false")]);
+    assert_ok(&unchanged);
+    assert_eq!(subscription_arn_from(&unchanged), plain_arn);
+    let err = subscribe(plain_queue, &[("FilterPolicy", r#"{"event":["created"]}"#)])
+        .err()
+        .expect("adding a filter policy is a change");
+    assert_eq!(err.message(), different);
+    {
+        let s = state.read();
+        assert!(!s.default_regional().unwrap().subscriptions[&plain_arn]
+            .attributes
+            .contains_key("FilterPolicy"));
+    }
+
+    // A filter policy compares as JSON, and its scope defaults to
+    // MessageAttributes whether or not the repeat names it.
+    let filter_queue = "arn:aws:sqs:us-east-1:123456789012:filter-queue";
+    let filtered = subscribe(
+        filter_queue,
+        &[(
+            "FilterPolicy",
+            r#"{"event":["created"],"size":[{"numeric":[">",1]}]}"#,
+        )],
+    );
+    assert_ok(&filtered);
+    let filtered_arn = subscription_arn_from(&filtered);
+    for attrs in [
+        &[(
+            "FilterPolicy",
+            r#"{ "size": [{"numeric": [">", 1]}], "event": ["created"] }"#,
+        )][..],
+        &[("FilterPolicyScope", "MessageAttributes")][..],
+    ] {
+        let repeat = subscribe(filter_queue, attrs);
+        assert_ok(&repeat);
+        assert_eq!(subscription_arn_from(&repeat), filtered_arn);
+    }
+    let err = subscribe(filter_queue, &[("FilterPolicyScope", "MessageBody")])
+        .err()
+        .expect("changing the filter policy scope is a change");
+    assert_eq!(err.message(), different);
 }
 
 #[test]

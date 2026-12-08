@@ -123,7 +123,8 @@ fn sns_inline_subscriptions(props: &serde_json::Value) -> Vec<(String, String)> 
         ) else {
             continue;
         };
-        let pair = (protocol.to_string(), endpoint.to_string());
+        // SNS matches the protocol case-insensitively and stores it in lower case.
+        let pair = (protocol.to_ascii_lowercase(), endpoint.to_string());
         if !out.contains(&pair) {
             out.push(pair);
         }
@@ -373,10 +374,12 @@ impl ResourceProvisioner {
             .get("TopicArn")
             .and_then(|v| v.as_str())
             .ok_or("SNS Subscription requires TopicArn")?;
+        // SNS matches the protocol case-insensitively and stores it in lower case.
         let protocol = props
             .get("Protocol")
             .and_then(|v| v.as_str())
-            .ok_or("SNS Subscription requires Protocol")?;
+            .ok_or("SNS Subscription requires Protocol")?
+            .to_ascii_lowercase();
         let endpoint = props
             .get("Endpoint")
             .and_then(|v| v.as_str())
@@ -424,7 +427,7 @@ impl ResourceProvisioner {
         let subscription = SnsSubscription {
             subscription_arn: sub_arn.clone(),
             topic_arn: topic_arn.to_string(),
-            protocol: protocol.to_string(),
+            protocol,
             endpoint: endpoint.to_string(),
             owner: self.account_id.clone(),
             // Parse the delivery/filter attributes at create time (previously
