@@ -1404,7 +1404,7 @@ fn store_named_config(
     svc.store
         .put_bucket_subresource(account_id, bucket, kind.subresource(), &payload)
         .map_err(crate::service::persistence_error)?;
-    Ok(empty_response(StatusCode::OK))
+    Ok(empty_response(StatusCode::NO_CONTENT))
 }
 
 /// S3's message for a configuration id the bucket does not have (recorded).

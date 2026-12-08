@@ -9167,6 +9167,55 @@ fn update_object_encryption_persists_reencrypted_body() {
     assert_eq!(obj.sse_kms_key_id.as_deref(), Some(key));
 }
 
+/// S3 answers a successful PutBucket{Inventory,Metrics,Analytics,
+/// IntelligentTiering}Configuration with 204 No Content, as it does the other
+/// bucket configuration writes.
+#[test]
+fn bucket_configuration_puts_answer_no_content() {
+    let svc = make_service();
+    seed_bucket(&svc, "b");
+    let inventory = br#"<InventoryConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>c1</Id><IsEnabled>true</IsEnabled><Destination><S3BucketDestination><Bucket>arn:aws:s3:::dest</Bucket><Format>CSV</Format></S3BucketDestination></Destination><Schedule><Frequency>Daily</Frequency></Schedule><IncludedObjectVersions>Current</IncludedObjectVersions></InventoryConfiguration>"#;
+    let req = make_request(
+        Method::PUT,
+        "/b",
+        &[("inventory", ""), ("id", "c1")],
+        inventory,
+    );
+    let resp = svc.put_bucket_inventory("123456789012", &req, "b").unwrap();
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "inventory");
+
+    let metrics = br#"<MetricsConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>c1</Id></MetricsConfiguration>"#;
+    let req = make_request(Method::PUT, "/b", &[("metrics", ""), ("id", "c1")], metrics);
+    let resp = svc
+        .put_bucket_metrics_config("123456789012", &req, "b")
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "metrics");
+
+    let analytics = br#"<AnalyticsConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>c1</Id><StorageClassAnalysis/></AnalyticsConfiguration>"#;
+    let req = make_request(
+        Method::PUT,
+        "/b",
+        &[("analytics", ""), ("id", "c1")],
+        analytics,
+    );
+    let resp = svc
+        .put_bucket_analytics_config("123456789012", &req, "b")
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "analytics");
+
+    let tiering = br#"<IntelligentTieringConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>c1</Id><Status>Enabled</Status><Tiering><Days>90</Days><AccessTier>ARCHIVE_ACCESS</AccessTier></Tiering></IntelligentTieringConfiguration>"#;
+    let req = make_request(
+        Method::PUT,
+        "/b",
+        &[("intelligent-tiering", ""), ("id", "c1")],
+        tiering,
+    );
+    let resp = svc
+        .put_bucket_intelligent_tiering_config("123456789012", &req, "b")
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::NO_CONTENT, "intelligent tiering");
+}
+
 #[test]
 fn inventory_optional_field_intelligent_tiering_reference_date_round_trips() {
     let svc = make_service();
