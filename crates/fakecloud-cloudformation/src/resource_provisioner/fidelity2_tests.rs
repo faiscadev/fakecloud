@@ -887,6 +887,33 @@ fn sns_subscription_to_another_accounts_topic_lands_with_the_topic() {
         .expect("allowed by the topic policy");
 }
 
+#[test]
+fn sns_subscription_protocol_is_stored_in_lower_case() {
+    // SNS matches the protocol case-insensitively, so "SQS" is the "sqs"
+    // subscription that delivery and Subscribe look for.
+    let prov = make_provisioner();
+    let topic = create(&prov, "AWS::SNS::Topic", "T", json!({"TopicName": "upper"}));
+    let topic_arn = topic.physical_id.clone();
+    let endpoint = "arn:aws:sqs:us-east-1:123456789012:upper-queue";
+    let first = create(
+        &prov,
+        "AWS::SNS::Subscription",
+        "S",
+        json!({"TopicArn": topic_arn, "Protocol": "SQS", "Endpoint": endpoint}),
+    );
+    let again = create(
+        &prov,
+        "AWS::SNS::Subscription",
+        "S2",
+        json!({"TopicArn": topic_arn, "Protocol": "sqs", "Endpoint": endpoint}),
+    );
+    assert_eq!(first.physical_id, again.physical_id);
+    let sns = prov.sns_state.read();
+    let subs = &sns.regional(ACCT, "us-east-1").unwrap().subscriptions;
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[&first.physical_id].protocol, "sqs");
+}
+
 // ---------------------------------------------------------------------------
 // Ref values
 // ---------------------------------------------------------------------------

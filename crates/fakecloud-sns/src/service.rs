@@ -576,7 +576,12 @@ impl AwsService for SnsService {
         let mut out = std::collections::BTreeMap::new();
         if action.action == "Subscribe" {
             if let Some(protocol) = param(request, "Protocol") {
-                out.insert("sns:protocol".to_string(), vec![protocol]);
+                // Subscribe matches the protocol case-insensitively, so the
+                // condition sees it as it is stored.
+                out.insert(
+                    "sns:protocol".to_string(),
+                    vec![protocol.to_ascii_lowercase()],
+                );
             }
             if let Some(endpoint) = param(request, "Endpoint") {
                 out.insert("sns:endpoint".to_string(), vec![endpoint]);
@@ -976,7 +981,10 @@ impl SnsService {
 
     fn subscribe(&self, req: &AwsRequest) -> Result<AwsResponse, AwsServiceError> {
         let topic_arn = required(req, "TopicArn")?;
-        let protocol = required(req, "Protocol")?;
+        // AWS matches the protocol case-insensitively and stores it in lower
+        // case, so "SQS" names the same subscription as "sqs".
+        let requested_protocol = required(req, "Protocol")?;
+        let protocol = requested_protocol.to_ascii_lowercase();
         // AWS rejects an unknown protocol with InvalidParameter rather than
         // creating a phantom subscription that can never deliver.
         const VALID_PROTOCOLS: &[&str] = &[
@@ -994,7 +1002,9 @@ impl SnsService {
             return Err(AwsServiceError::aws_error(
                 StatusCode::BAD_REQUEST,
                 "InvalidParameter",
-                format!("Invalid parameter: Protocol: {protocol} is not a valid protocol"),
+                format!(
+                    "Invalid parameter: Protocol: {requested_protocol} is not a valid protocol"
+                ),
             ));
         }
         let endpoint = param(req, "Endpoint").unwrap_or_default();
@@ -1071,6 +1081,10 @@ impl SnsService {
             }
         }
 
+        // The attributes as requested, before any default is filled in, to
+        // compare with an existing subscription.
+        let requested_attrs = sub_attrs.clone();
+
         // Validate and auto-set FilterPolicy
         let mut attributes = sub_attrs;
         if let Some(fp) = attributes.get("FilterPolicy") {
@@ -1090,6 +1104,23 @@ impl SnsService {
         let state = accounts.regional_mut(&topic_account, &req.region);
         for sub in state.subscriptions.values() {
             if sub.topic_arn == topic_arn && sub.protocol == protocol && sub.endpoint == endpoint {
+                // A repeat with the same or omitted attributes returns the
+                // existing subscription; AWS refuses one that would change
+                // them, and leaves the subscription as it was.
+                let differs = requested_attrs.iter().any(|(key, value)| {
+                    !same_subscription_attribute(
+                        key,
+                        sub.attributes.get(key).map(String::as_str),
+                        value,
+                    )
+                });
+                if differs {
+                    return Err(AwsServiceError::aws_error(
+                        StatusCode::BAD_REQUEST,
+                        "InvalidParameter",
+                        "Invalid parameter: Attributes Reason: Subscription already exists with different attributes",
+                    ));
+                }
                 return Ok(xml_resp(
                     &format!(
                         r#"<SubscribeResponse xmlns="http://sns.amazonaws.com/doc/2010-03-31/">
@@ -2099,6 +2130,27 @@ mod service_sms;
 mod helpers;
 pub use helpers::topic_arn;
 pub(crate) use helpers::*;
+
+/// Whether a subscription attribute already has the value a repeat Subscribe
+/// asks for. An attribute that was never set has its default value, and the
+/// JSON policies compare as JSON, so formatting and key order do not count.
+fn same_subscription_attribute(key: &str, current: Option<&str>, requested: &str) -> bool {
+    let current = match (key, current) {
+        ("RawMessageDelivery", None) => "false",
+        ("FilterPolicyScope", None) => "MessageAttributes",
+        (_, Some(current)) => current,
+        (_, None) => return false,
+    };
+    if matches!(key, "FilterPolicy" | "DeliveryPolicy" | "RedrivePolicy") {
+        if let (Ok(a), Ok(b)) = (
+            serde_json::from_str::<serde_json::Value>(current),
+            serde_json::from_str::<serde_json::Value>(requested),
+        ) {
+            return a == b;
+        }
+    }
+    current == requested
+}
 
 #[cfg(test)]
 #[path = "service_tests.rs"]
