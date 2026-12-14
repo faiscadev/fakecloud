@@ -9547,6 +9547,117 @@ fn oauth_implicit_grant_applies_pretoken_overrides_to_access_token() {
     assert_eq!(claims["tenant"], "acme");
 }
 
+/// A `UsernameAttributes=["email"]` pool stores a generated username, and its
+/// users sign in to the Hosted UI with their email, as on AWS. Both grants must
+/// accept the email and issue tokens for the stored username. Checking the
+/// supplied identifier against the stored usernames directly answers
+/// `access_denied`.
+#[test]
+fn oauth_authorize_signs_in_by_email_in_username_attributes_pool() {
+    let (svc, state) = make_svc();
+    let resp = block_on(svc.create_user_pool(&make_req(
+        "CreateUserPool",
+        &json!({"PoolName": "emailpool", "UsernameAttributes": ["email"]}).to_string(),
+    )))
+    .unwrap();
+    let pool_id = resp_json(&resp)["UserPool"]["Id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = svc
+        .create_user_pool_client(&make_req(
+            "CreateUserPoolClient",
+            &json!({
+                "UserPoolId": pool_id,
+                "ClientName": "hosted-ui",
+                "CallbackURLs": ["https://app/callback"],
+                "AllowedOAuthFlows": ["code", "implicit"],
+                "AllowedOAuthScopes": ["openid", "email"],
+                "AllowedOAuthFlowsUserPoolClient": true,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let client_id = resp_json(&resp)["UserPoolClient"]["ClientId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = block_on(
+        svc.admin_create_user(&make_req(
+            "AdminCreateUser",
+            &json!({
+                "UserPoolId": pool_id,
+                "Username": "dana@example.com",
+                "MessageAction": "SUPPRESS",
+            })
+            .to_string(),
+        )),
+    )
+    .unwrap();
+    let minted = resp_json(&resp)["User"]["Username"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(minted, "dana@example.com");
+    set_user_password(&svc, &pool_id, "dana@example.com", "P@ssw0rd!");
+
+    let authorize = |response_type: &str| {
+        let req = OAuth2AuthorizeRequest {
+            response_type: response_type.to_string(),
+            client_id: client_id.clone(),
+            redirect_uri: "https://app/callback".to_string(),
+            scope: None,
+            state: None,
+            code_challenge: None,
+            code_challenge_method: None,
+            nonce: None,
+            username: Some("dana@example.com".to_string()),
+            password: Some("P@ssw0rd!".to_string()),
+        };
+        match block_on(handle_oauth2_authorize(&state, &req, "us-east-1", None)).unwrap() {
+            OAuth2AuthorizeOutcome::Redirect(url) => url,
+            other => panic!("expected a redirect, got {other:?}"),
+        }
+    };
+
+    // Authorization code grant: the code redeems to tokens for the stored user.
+    let url = authorize("code");
+    let code = url
+        .split_once('?')
+        .and_then(|(_, query)| query.split('&').find_map(|kv| kv.strip_prefix("code=")))
+        .unwrap_or_else(|| panic!("redirect must carry a code: {url}"));
+    let params = BTreeMap::from([
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("client_id".to_string(), client_id.clone()),
+        ("code".to_string(), code.to_string()),
+        (
+            "redirect_uri".to_string(),
+            "https://app/callback".to_string(),
+        ),
+    ]);
+    let tokens = block_on(handle_oauth2_token(
+        &state,
+        &params,
+        None,
+        "us-east-1",
+        None,
+    ))
+    .unwrap();
+    assert_eq!(decode_jwt_claims(&tokens.access_token)["username"], minted);
+
+    // Implicit grant: tokens in the fragment carry the stored username.
+    let url = authorize("token");
+    let access = url
+        .split_once('#')
+        .and_then(|(_, fragment)| {
+            fragment
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("access_token="))
+        })
+        .unwrap_or_else(|| panic!("redirect must carry an access token: {url}"));
+    assert_eq!(decode_jwt_claims(access)["username"], minted);
+}
+
 /// With NO PreTokenGeneration trigger configured, the OAuth grant path must mint
 /// tokens unchanged: `oauth_pre_token_overrides` returns `None` and
 /// `generate_tokens_with_overrides` injects nothing. Guards that the override

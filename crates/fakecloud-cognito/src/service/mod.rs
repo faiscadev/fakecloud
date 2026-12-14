@@ -4051,6 +4051,18 @@ pub async fn handle_oauth2_authorize(
         });
     };
 
+    // UsernameAttributes / AliasAttributes pools store a generated
+    // username; users sign in with their email, phone number or
+    // preferred_username instead, as on InitiateAuth. Everything below
+    // (credential check, code, tokens) works on the stored username.
+    let username = state
+        .read()
+        .iter()
+        .find(|(_, account)| account.users.contains_key(&pool_id))
+        .map(|(_, account)| resolve_alias_username(account, &pool_id, username))
+        .unwrap_or_else(|| username.to_string());
+    let username = username.as_str();
+
     // Verify credentials inline. We don't run the
     // PreAuthentication/PostAuthentication Lambda triggers here —
     // those fire from the AdminInitiateAuth path and the Hosted UI
