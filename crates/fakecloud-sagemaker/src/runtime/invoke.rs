@@ -112,11 +112,7 @@ pub(crate) fn select(
         }
     };
     let index = match steer.session_id {
-        Some(id) => {
-            let mut h = DefaultHasher::new();
-            id.hash(&mut h);
-            h.finish() as usize % variant.instances.len()
-        }
+        Some(id) => session_instance(id, &variant.instances),
         None => tick % variant.instances.len(),
     };
     let instance = &variant.instances[index];
@@ -138,6 +134,23 @@ pub(crate) fn select(
         variant: variant.name.clone(),
         containers,
     })
+}
+
+/// The instance a session sticks to: rendezvous hashing over the instances'
+/// container ids, so scaling the variant only moves the sessions that must
+/// move (those of a removed instance, and the share a new instance takes),
+/// where hashing modulo the count would reshuffle nearly every session.
+fn session_instance(session: &str, instances: &[Vec<RunningContainer>]) -> usize {
+    instances
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, inst)| {
+            let mut h = DefaultHasher::new();
+            session.hash(&mut h);
+            inst.first().map(|c| c.id.as_str()).hash(&mut h);
+            h.finish()
+        })
+        .map_or(0, |(i, _)| i)
 }
 
 /// A fresh uniform number in `[0, 1)`.
@@ -578,6 +591,45 @@ mod tests {
         for t in 1..6 {
             assert_eq!(pick(&vs, s, 0.0, t).unwrap(), first);
         }
+    }
+
+    #[test]
+    fn a_session_stays_put_when_other_instances_come_and_go() {
+        let inst = |id: &str| vec![rc(id, None)];
+        let sessions: Vec<String> = (0..60).map(|i| format!("session-{i}")).collect();
+        let on = |instances: Vec<Vec<RunningContainer>>, s: &str| {
+            let vs = vec![view("a", 1.0, false, instances)];
+            let steer = Steering {
+                session_id: Some(s),
+                ..Steering::default()
+            };
+            pick(&vs, steer, 0.0, 0).unwrap().containers[0].id.clone()
+        };
+        let four = || vec![inst("i0"), inst("i1"), inst("i2"), inst("i3")];
+        let mut moved_on_removal = 0;
+        let mut moved_on_growth = 0;
+        for s in &sessions {
+            let before = on(four(), s);
+            // Removing an instance the session is not on leaves it alone.
+            let mut fewer = four();
+            fewer.retain(|i| i[0].id != "i3");
+            let after_removal = on(fewer, s);
+            if before != "i3" {
+                assert_eq!(before, after_removal, "{s}");
+            } else {
+                moved_on_removal += 1;
+            }
+            // A new instance takes some sessions and never reshuffles the rest.
+            let mut more = four();
+            more.push(inst("i4"));
+            let after_growth = on(more, s);
+            if after_growth != before {
+                assert_eq!(after_growth, "i4", "{s}");
+                moved_on_growth += 1;
+            }
+        }
+        assert!(moved_on_removal > 0 && moved_on_growth > 0);
+        assert!(moved_on_growth < sessions.len() / 2, "{moved_on_growth}");
     }
 
     #[test]
