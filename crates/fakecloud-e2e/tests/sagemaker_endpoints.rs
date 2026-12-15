@@ -56,6 +56,8 @@ async fn ping_server() -> u16 {
                 let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
                 let resp = if text.starts_with("GET /ping") {
                     "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if body == "stream" {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/jsonlines\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n".to_string()
                 } else if body == "bad" {
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbad input".to_string()
                 } else {
@@ -268,4 +270,63 @@ async fn invoke_endpoint_proxies_to_the_container() {
             _
         )
     ));
+}
+
+#[tokio::test]
+async fn invoke_endpoint_with_response_stream_delivers_the_chunks() {
+    use aws_sdk_sagemakerruntime::types::ResponseStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = ping_server().await;
+    let (cli, _log) = fake_cli(dir.path(), port);
+    let server = TestServer::start_with_env(&[("FAKECLOUD_CONTAINER_CLI", &cli)]).await;
+    let c = client(&server).await;
+    c.create_model()
+        .model_name("m")
+        .execution_role_arn("arn:aws:iam::123456789012:role/r")
+        .primary_container(ContainerDefinition::builder().image("my/image:1").build())
+        .send()
+        .await
+        .unwrap();
+    c.create_endpoint_config()
+        .endpoint_config_name("cfg")
+        .production_variants(
+            ProductionVariant::builder()
+                .variant_name("AllTraffic")
+                .model_name("m")
+                .initial_instance_count(1)
+                .instance_type(ProductionVariantInstanceType::MlM5Large)
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    c.create_endpoint()
+        .endpoint_name("ep")
+        .endpoint_config_name("cfg")
+        .send()
+        .await
+        .unwrap();
+    wait_status(&c, "ep", EndpointStatus::InService).await;
+
+    let conf = aws_sdk_sagemakerruntime::config::Builder::from(&server.aws_config().await).build();
+    let rt = aws_sdk_sagemakerruntime::Client::from_conf(conf);
+    let mut out = rt
+        .invoke_endpoint_with_response_stream()
+        .endpoint_name("ep")
+        .content_type("text/plain")
+        .body(aws_sdk_sagemakerruntime::primitives::Blob::new("stream"))
+        .send()
+        .await
+        .expect("invoke_endpoint_with_response_stream");
+    assert_eq!(out.invoked_production_variant(), Some("AllTraffic"));
+    assert_eq!(out.content_type(), Some("application/jsonlines"));
+    let mut got = Vec::new();
+    while let Some(ev) = out.body.recv().await.expect("event") {
+        match ev {
+            ResponseStream::PayloadPart(p) => got.extend_from_slice(p.bytes().unwrap().as_ref()),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    assert_eq!(got, b"abcdef");
 }

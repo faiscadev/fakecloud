@@ -13,6 +13,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use fakecloud_core::service::{AwsRequest, AwsResponse, AwsServiceError, ResponseBody};
 
 use super::containers::{RunningContainer, VariantView};
+use super::eventstream;
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
@@ -191,26 +192,21 @@ fn model_error(status: u16, label: &str, body: &[u8]) -> AwsServiceError {
     )
 }
 
-/// What a container answered.
-pub(crate) struct ContainerReply {
-    pub content_type: Option<String>,
-    pub headers: Vec<(&'static str, String)>,
-    pub body: Bytes,
-}
-
-/// POST `body` to one container's `/invocations`. Non-2xx answers and
-/// transport failures become the model's `ModelError`.
-pub(crate) async fn call_container(
+/// POST `body` to one container's `/invocations` and return its answer once
+/// the status line is in. Non-2xx answers and transport failures become the
+/// model's `ModelError`.
+pub(crate) async fn post_container(
     http: &reqwest::Client,
     container: &RunningContainer,
     headers: &HeaderMap,
     content_type: Option<&str>,
     accept: Option<&str>,
     body: Bytes,
-) -> Result<ContainerReply, AwsServiceError> {
+    timeout: Duration,
+) -> Result<reqwest::Response, AwsServiceError> {
     let label = container_label(container);
     let url = format!("http://{}:{}/invocations", container.host, container.port);
-    let mut rb = http.post(url).timeout(INVOCATION_TIMEOUT).body(body);
+    let mut rb = http.post(url).timeout(timeout).body(body);
     for name in FORWARDED {
         if matches!(*name, "content-type" | "accept") {
             continue;
@@ -228,47 +224,88 @@ pub(crate) async fn call_container(
     let resp = match rb.send().await {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
-            return Err(AwsServiceError::aws_error_with_fields(
+            return Err(AwsServiceError::aws_error(
                 StatusCode::FAILED_DEPENDENCY,
                 "ModelError",
                 format!(
                     "Your invocation timed out while waiting for a response from container {label}."
                 ),
-                Vec::new(),
             ))
         }
         Err(e) => {
-            return Err(AwsServiceError::aws_error_with_fields(
+            return Err(AwsServiceError::aws_error(
                 StatusCode::FAILED_DEPENDENCY,
                 "ModelError",
                 format!("Unable to reach container {label}: {e}"),
-                Vec::new(),
             ))
         }
     };
     let status = resp.status().as_u16();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let mut out = Vec::new();
-    for name in RETURNED {
-        if let Some(v) = resp.headers().get(*name).and_then(|v| v.to_str().ok()) {
-            out.push((*name, v.to_string()));
-        }
-    }
-    let bytes = resp.bytes().await.map_err(|e| {
-        AwsServiceError::aws_error_with_fields(
-            StatusCode::FAILED_DEPENDENCY,
-            "ModelError",
-            format!("Container {label} closed the connection: {e}"),
-            Vec::new(),
-        )
-    })?;
     if !(200..300).contains(&status) {
+        let bytes = resp.bytes().await.unwrap_or_default();
         return Err(model_error(status, label, &bytes));
     }
+    Ok(resp)
+}
+
+/// What a container answered.
+pub(crate) struct ContainerReply {
+    pub content_type: Option<String>,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Bytes,
+}
+
+/// The headers of a container answer that go back to the caller.
+fn returned_headers(resp: &reqwest::Response) -> Vec<(&'static str, String)> {
+    RETURNED
+        .iter()
+        .filter_map(|name| {
+            resp.headers()
+                .get(*name)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| (*name, v.to_string()))
+        })
+        .collect()
+}
+
+fn content_type_of(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// POST to one container and read the whole answer.
+pub(crate) async fn call_container(
+    http: &reqwest::Client,
+    container: &RunningContainer,
+    headers: &HeaderMap,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    body: Bytes,
+) -> Result<ContainerReply, AwsServiceError> {
+    let resp = post_container(
+        http,
+        container,
+        headers,
+        content_type,
+        accept,
+        body,
+        INVOCATION_TIMEOUT,
+    )
+    .await?;
+    let content_type = content_type_of(&resp);
+    let out = returned_headers(&resp);
+    let bytes = resp.bytes().await.map_err(|e| {
+        AwsServiceError::aws_error(
+            StatusCode::FAILED_DEPENDENCY,
+            "ModelError",
+            format!(
+                "Container {} closed the connection: {e}",
+                container_label(container)
+            ),
+        )
+    })?;
     Ok(ContainerReply {
         content_type,
         headers: out,
@@ -321,6 +358,87 @@ pub(crate) async fn invoke(
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string()),
         body: ResponseBody::Bytes(reply.body),
+        headers,
+    })
+}
+
+/// How long a response stream may run.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// `InvokeEndpointWithResponseStream`: like [`invoke`], but the last
+/// container's answer is returned as an event stream, one `PayloadPart` per
+/// chunk the container sent. A failure after the stream has started ends it
+/// with an in-stream `ModelStreamError`, as the status line is already gone.
+pub(crate) async fn invoke_stream(
+    http: &reqwest::Client,
+    selected: &Selected,
+    req: &AwsRequest,
+) -> Result<AwsResponse, AwsServiceError> {
+    let accept = header(&req.headers, "x-amzn-sagemaker-accept");
+    let mut content_type =
+        header(&req.headers, "x-amzn-sagemaker-content-type").map(str::to_string);
+    let mut body = req.body.clone();
+    let last = selected.containers.len() - 1;
+    for c in &selected.containers[..last] {
+        let r = call_container(http, c, &req.headers, content_type.as_deref(), None, body).await?;
+        content_type = r.content_type.or(content_type);
+        body = r.body;
+    }
+    let container = &selected.containers[last];
+    let mut resp = post_container(
+        http,
+        container,
+        &req.headers,
+        content_type.as_deref(),
+        accept,
+        body,
+        STREAM_TIMEOUT,
+    )
+    .await?;
+    let answer_type = content_type_of(&resp);
+    let returned = returned_headers(&resp);
+    let mut frames = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) if !chunk.is_empty() => {
+                frames.extend(eventstream::payload_part(&chunk));
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => {
+                frames.extend(eventstream::model_stream_error(
+                    &format!(
+                        "Container {} ended the response stream early: {e}",
+                        container_label(container)
+                    ),
+                    "500",
+                ));
+                break;
+            }
+        }
+    }
+    let mut headers = HeaderMap::new();
+    for (name, value) in &returned {
+        if let Ok(v) = HeaderValue::from_str(value) {
+            headers.insert(HeaderName::from_static(name), v);
+        }
+    }
+    if let Some(v) = answer_type
+        .as_deref()
+        .and_then(|v| HeaderValue::from_str(v).ok())
+    {
+        headers.insert(HeaderName::from_static("x-amzn-sagemaker-content-type"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&selected.variant) {
+        headers.insert(
+            HeaderName::from_static("x-amzn-invoked-production-variant"),
+            v,
+        );
+    }
+    Ok(AwsResponse {
+        status: StatusCode::OK,
+        content_type: "application/vnd.amazon.eventstream".to_string(),
+        body: ResponseBody::Bytes(Bytes::from(frames)),
         headers,
     })
 }
@@ -683,5 +801,114 @@ mod tests {
             "{second}"
         );
         assert!(second.contains("accept: text/plain"));
+    }
+
+    /// Frames of an event stream as `(event or exception type, payload)`.
+    fn frames(mut buf: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        while !buf.is_empty() {
+            let (h, p, total) = super::super::eventstream::tests::decode(buf);
+            let kind = h
+                .iter()
+                .find(|(n, _)| n == ":event-type" || n == ":exception-type")
+                .unwrap()
+                .1
+                .clone();
+            out.push((kind, p));
+            buf = &buf[total..];
+        }
+        out
+    }
+
+    /// Answer with chunked `parts`, pausing between them; `finish` ends the
+    /// body cleanly, otherwise the connection drops mid-stream.
+    async fn serve_chunked(parts: &'static [&'static str], finish: bool) -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 8192];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/jsonlines\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                .await;
+            for p in parts {
+                let _ = s
+                    .write_all(format!("{:x}\r\n{p}\r\n", p.len()).as_bytes())
+                    .await;
+                let _ = s.flush().await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            if finish {
+                let _ = s.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_one_payload_part_per_chunk() {
+        let port = serve_chunked(&["one", "two"], true).await;
+        let sel = Selected {
+            variant: "v".into(),
+            containers: vec![container(port, None)],
+        };
+        let req = request("q", &[("x-amzn-sagemaker-accept", "application/jsonlines")]);
+        let resp = invoke_stream(&reqwest::Client::new(), &sel, &req)
+            .await
+            .unwrap();
+        assert_eq!(resp.content_type, "application/vnd.amazon.eventstream");
+        assert_eq!(
+            resp.headers["x-amzn-sagemaker-content-type"],
+            "application/jsonlines"
+        );
+        assert_eq!(resp.headers["x-amzn-invoked-production-variant"], "v");
+        let ResponseBody::Bytes(b) = &resp.body else {
+            panic!("bytes")
+        };
+        let f = frames(b);
+        assert_eq!(
+            f,
+            [
+                ("PayloadPart".to_string(), b"one".to_vec()),
+                ("PayloadPart".to_string(), b"two".to_vec())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_short_ends_with_a_model_stream_error() {
+        let port = serve_chunked(&["one"], false).await;
+        let sel = Selected {
+            variant: "v".into(),
+            containers: vec![container(port, None)],
+        };
+        let resp = invoke_stream(&reqwest::Client::new(), &sel, &request("q", &[]))
+            .await
+            .unwrap();
+        let ResponseBody::Bytes(b) = &resp.body else {
+            panic!("bytes")
+        };
+        let f = frames(b);
+        assert_eq!(f[0], ("PayloadPart".to_string(), b"one".to_vec()));
+        assert_eq!(f.last().unwrap().0, "ModelStreamError");
+        let v: serde_json::Value = serde_json::from_slice(&f.last().unwrap().1).unwrap();
+        assert_eq!(v["ErrorCode"], "500");
+    }
+
+    #[tokio::test]
+    async fn a_stream_container_error_is_a_model_error_before_any_frame() {
+        let (port, _s) = serve("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr").await;
+        let sel = Selected {
+            variant: "v".into(),
+            containers: vec![container(port, None)],
+        };
+        let err = invoke_stream(&reqwest::Client::new(), &sel, &request("q", &[]))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), "ModelError");
     }
 }

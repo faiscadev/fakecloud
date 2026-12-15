@@ -26,6 +26,7 @@ use containers::EndpointRuntime;
 use lifecycle::Lifecycle;
 
 pub mod containers;
+pub(crate) mod eventstream;
 pub(crate) mod invoke;
 pub mod lifecycle;
 pub mod spec;
@@ -204,7 +205,8 @@ impl SageMakerService {
         self.require_endpoint(&req.account_id, &endpoint)?;
         match op {
             RuntimeOp::Sync => self.invoke_endpoint(&req, &endpoint).await,
-            RuntimeOp::Async | RuntimeOp::ResponseStream => Err(AwsServiceError::aws_error(
+            RuntimeOp::ResponseStream => self.invoke_endpoint_stream(&req, &endpoint).await,
+            RuntimeOp::Async => Err(AwsServiceError::aws_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "ServiceUnavailable",
                 format!("{} is not available yet.", op.name()),
@@ -218,6 +220,26 @@ impl SageMakerService {
         req: &AwsRequest,
         endpoint: &str,
     ) -> Result<AwsResponse, AwsServiceError> {
+        let (runtime, selected) = self.route_invocation(req, endpoint)?;
+        invoke::invoke(runtime.http(), &selected, req).await
+    }
+
+    /// `InvokeEndpointWithResponseStream`.
+    async fn invoke_endpoint_stream(
+        &self,
+        req: &AwsRequest,
+        endpoint: &str,
+    ) -> Result<AwsResponse, AwsServiceError> {
+        let (runtime, selected) = self.route_invocation(req, endpoint)?;
+        invoke::invoke_stream(runtime.http(), &selected, req).await
+    }
+
+    /// Check the endpoint serves traffic and choose where the request goes.
+    fn route_invocation(
+        &self,
+        req: &AwsRequest,
+        endpoint: &str,
+    ) -> Result<(&Arc<EndpointRuntime>, invoke::Selected), AwsServiceError> {
         let (status, key) = {
             let g = self.state.read();
             let data = g.get(&req.account_id);
@@ -267,7 +289,7 @@ impl SageMakerService {
         };
         let selected = invoke::select(&variants, steer, invoke::roll(), invoke::next_tick())
             .map_err(|e| invoke::select_error(e, endpoint, &req.account_id))?;
-        invoke::invoke(runtime.http(), &selected, req).await
+        Ok((runtime, selected))
     }
 
     /// The stored endpoint record, or the not-found `ValidationError`.
