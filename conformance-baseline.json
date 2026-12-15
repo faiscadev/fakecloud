@@ -1,6 +1,6 @@
 {
-  "variants_passed": 260001,
-  "total_variants": 260001,
+  "variants_passed": 260242,
+  "total_variants": 260242,
   "per_service": {
     "ce": {
       "passed": 1787,
@@ -433,6 +433,10 @@
     "batch": {
       "passed": 1257,
       "total": 1257
+    },
+    "sagemaker-runtime": {
+      "passed": 241,
+      "total": 241
     }
   }
 }

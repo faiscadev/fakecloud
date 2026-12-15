@@ -229,6 +229,9 @@ pub(super) fn service_protocol(service_name: &str) -> Protocol {
         "ses" => Protocol::Rest,
         "bedrock" => Protocol::Rest,
         "bedrock-runtime" => Protocol::Rest,
+        // Amazon SageMaker Runtime: restJson1 data plane, served by the
+        // sagemaker crate beside its awsJson1.1 control plane.
+        "sagemaker-runtime" => Protocol::Rest,
         "bedrock-agent" => Protocol::Rest,
         "bedrock-agent-runtime" => Protocol::Rest,
         "scheduler" => Protocol::Rest,

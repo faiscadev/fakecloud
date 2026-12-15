@@ -1,13 +1,14 @@
 +++
 title = "Amazon SageMaker"
-description = "Amazon SageMaker (sagemaker) on fakecloud: the full 409-operation ML control plane — models, endpoints, endpoint configs, training/processing/transform/AutoML/tuning jobs, notebook instances, pipelines, feature groups, domains, model packages — at 100% conformance. awsJson1.1."
+description = "Amazon SageMaker (sagemaker) on fakecloud: the full ML control plane plus the SageMaker Runtime data plane, 412 operations in all. Endpoints run real inference containers that InvokeEndpoint, InvokeEndpointWithResponseStream and InvokeEndpointAsync call, at 100% conformance. awsJson1.1 and restJson1."
 weight = 80
 +++
 
 fakecloud implements the **Amazon SageMaker control plane** (`sagemaker`, SDK id
-`SageMaker`, endpoint prefix `api.sagemaker`) as an **awsJson1.1** service. All
-**409 operations** ship with **100% conformance** against AWS's own Smithy
-model, backed by account-partitioned state that persists across restarts in
+`SageMaker`, endpoint prefix `api.sagemaker`) as an **awsJson1.1** service, and
+the **SageMaker Runtime** data plane (`sagemaker-runtime`, endpoint prefix
+`runtime.sagemaker`) as **restJson1**: 409 + 3 = **412 operations**, all with
+**100% conformance** against AWS's own Smithy models, backed by account-partitioned state that persists across restarts in
 persistent mode. SageMaker signs SigV4 with the `sagemaker` scope; every request
 is a `POST /` whose operation is selected by the `X-Amz-Target: SageMaker.<Op>`
 header, with all inputs carried in the JSON body (no HTTP path / label / query
@@ -112,13 +113,86 @@ duplicate create returns `ResourceInUse`. Timestamps are emitted as awsJson1.1
 epoch-second JSON numbers. State is account-partitioned and persisted across
 restarts.
 
+## Endpoint containers
+
+With a container runtime (Docker or Podman, found the same way as for Lambda and
+ECS), an endpoint runs real inference containers:
+
+- `CreateEndpoint` / `UpdateEndpoint` read the endpoint config's production
+  variants and their models (`PrimaryContainer`, or `Containers` with
+  `InferenceExecutionConfig.Mode`), and start one container group per instance
+  (`InitialInstanceCount`, or the count and weight set by
+  `UpdateEndpointWeightsAndCapacities`). The endpoint is `Creating` /
+  `Updating` while that happens and `InService` once every container answers
+  `GET /ping` with 200 (up to 300 seconds).
+- A container is created from the model's `Image`, with the arguments `serve`,
+  port 8080 published on an ephemeral host port, `AWS_REGION` /
+  `AWS_DEFAULT_REGION` and the model's `Environment` (which wins). ECR image
+  URIs resolve against fakecloud's own ECR; other images are pulled when
+  absent, so a locally built image works.
+- `ModelDataUrl` (a `tar.gz` or a single object in fakecloud S3) is copied into
+  `/opt/ml/model` before the container starts.
+- An update starts new containers beside the old ones and swaps once all are
+  ready, so a failed update leaves the old containers serving: the endpoint
+  goes back to `InService` on its previous configuration with a
+  `FailureReason`. A failed create leaves the endpoint `Failed` with a
+  `FailureReason`.
+- `DeleteEndpoint`, a server reset and shutdown remove the containers. After a
+  restart, persisted endpoints are brought back up (shown as `Updating` until
+  they answer).
+
+With no container runtime, or with `FAKECLOUD_SAGEMAKER_DISABLE_BACKEND=1`,
+endpoints stay control-plane only: they report `InService` immediately and
+invoking one returns `ServiceUnavailable`.
+
+## SageMaker Runtime
+
+The runtime SDKs sign as `sagemaker`, the control plane's own scope. A request
+with an `X-Amz-Target` header is control plane; one without is a runtime
+request, routed by path: `POST /endpoints/{EndpointName}/invocations`,
+`.../async-invocations` and `.../invocations-response-stream`.
+
+- **`InvokeEndpoint`** picks a variant by weight (or `TargetVariant`), an
+  instance (a `SessionId` sticks to one; otherwise round-robin) and a container
+  (`TargetContainerHostname`; a serial pipeline runs them in order, each answer
+  feeding the next), posts the body to the container's `/invocations`, and
+  returns its body byte for byte with its `Content-Type`,
+  `X-Amzn-Invoked-Production-Variant` and `CustomAttributes`. A container
+  answer outside 2xx, an unreachable container or a 60 second timeout is a
+  `ModelError` (HTTP 424) carrying `OriginalStatusCode` and `OriginalMessage`.
+- **`InvokeEndpointWithResponseStream`** returns the container's answer as an
+  event stream with one `PayloadPart` per chunk the container sent, ending with
+  a `ModelStreamError` if the container drops the connection mid-stream.
+- **`InvokeEndpointAsync`** needs an endpoint config with
+  `AsyncInferenceConfig`. It answers 202 at once with `InferenceId` in the body
+  and `OutputLocation` / `FailureLocation` headers
+  (`<S3OutputPath>/[<S3OutputPathExtension>/]<Filename or InferenceId>.out`,
+  `<S3FailurePath or S3OutputPath>/.../<InferenceId>-error.out`), then reads the
+  inline `Body` (up to 128,000 bytes) or the `InputLocation` object from
+  fakecloud S3, calls the container, and writes the answer or the error message
+  to those locations. Success and error `NotificationConfig` topics receive an
+  `InferenceResult` event through fakecloud SNS. `RequestTTLSeconds`,
+  `InvocationTimeoutSeconds` and `MaxConcurrentInvocationsPerInstance` are
+  honoured.
+- An unknown endpoint, an endpoint that is not in service, an unknown
+  `TargetVariant` and malformed headers are `ValidationError` (HTTP 400).
+
+Container-side environment is the one thing real SageMaker adds that fakecloud
+does not: the container receives no execution-role credentials.
+
 ## Honest emulation choices
 
-This is the SageMaker **control plane** only. There is **no ML execution
-plane**: training / processing / transform / AutoML / tuning jobs are created,
-persisted, and described, but no container is scheduled, no model is trained,
-and no inference endpoint serves traffic. Jobs and endpoints are not advanced
-through a live lifecycle by a background scheduler — a described job reflects
-what was submitted, not a running computation. Presigned-URL operations
-(`CreatePresignedNotebookInstanceUrl`, `CreatePresignedDomainUrl`) are
-accepted as control-plane no-ops.
+Training / processing / transform / AutoML / tuning jobs are created,
+persisted, and described, but no container is scheduled and no model is
+trained; jobs are not advanced through a live lifecycle by a background
+scheduler — a described job reflects what was submitted, not a running
+computation. Presigned-URL operations (`CreatePresignedNotebookInstanceUrl`,
+`CreatePresignedDomainUrl`) are accepted as control-plane no-ops.
+
+Endpoint gaps: the container gets no execution-role credentials; `S3Prefix`
+model data and multi-model (`TargetModel`) loading are not emulated; inference
+components do not run containers of their own; the response stream is delivered
+once the container finishes (chunk boundaries are kept) rather than
+incrementally; queued asynchronous requests do not survive a restart;
+`IncludeInferenceResponseIn` is not honoured; and there is no Kubernetes
+backend (Docker and Podman only).

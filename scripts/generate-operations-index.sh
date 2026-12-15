@@ -83,6 +83,7 @@ SERVICES=(
     "iot|AWS IoT Core|iot"
     "iotwireless|AWS IoT Wireless|iotwireless"
     "sagemaker|Amazon SageMaker|sagemaker"
+    "sagemaker-runtime|Amazon SageMaker Runtime|sagemaker"
     "managedblockchain|Amazon Managed Blockchain|managedblockchain"
     "appsync|AWS AppSync|appsync"
     "glacier|Amazon S3 Glacier|glacier"

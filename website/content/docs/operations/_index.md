@@ -3678,6 +3678,12 @@ This is a surface listing, not an implementation manifest. For fakecloud's per-s
 - `UpdateWorkforce`
 - `UpdateWorkteam`
 
+## [Amazon SageMaker Runtime](@/docs/services/sagemaker.md)
+
+- `InvokeEndpoint`
+- `InvokeEndpointAsync`
+- `InvokeEndpointWithResponseStream`
+
 ## [Amazon Managed Blockchain](@/docs/services/managedblockchain.md)
 
 - `CreateAccessor`
