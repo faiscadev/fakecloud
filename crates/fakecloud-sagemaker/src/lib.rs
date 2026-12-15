@@ -1,4 +1,6 @@
-//! Amazon SageMaker (`sagemaker`) awsJson1.1 control-plane service for fakecloud.
+//! Amazon SageMaker (`sagemaker`) for fakecloud: the awsJson1.1 control plane
+//! and, in [`runtime`], the SageMaker Runtime data plane served by real
+//! inference containers.
 //!
 //! The full ~404-operation Amazon SageMaker Smithy model (SDK id `SageMaker`,
 //! SigV4 signing name `sagemaker`, awsJson1.1 protocol). Every request is a
@@ -9,6 +11,19 @@
 //! members are generated from the Smithy model (see `src/generated.rs`,
 //! produced by `scripts/generate-sagemaker-tables.py`), so the control plane
 //! tracks the model exactly.
+//!
+//! **Endpoints run containers.** With a container runtime (Docker / Podman)
+//! `CreateEndpoint` / `UpdateEndpoint` start the model's inference containers
+//! ([`runtime::lifecycle`], [`runtime::containers`]): the endpoint is
+//! `Creating` / `Updating` until they answer `GET /ping`, then `InService`, or
+//! `Failed` (a failed update rolls back) with a `FailureReason`. The SageMaker
+//! Runtime operations (`InvokeEndpoint`, `InvokeEndpointWithResponseStream`,
+//! `InvokeEndpointAsync`, restJson1) share the `sagemaker` signing scope and
+//! are told apart from the control plane by the missing `X-Amz-Target`; they
+//! proxy to those containers (`runtime::invoke`, `runtime::async_invoke`).
+//! Without a container runtime creating an endpoint fails, unless
+//! `FAKECLOUD_SAGEMAKER_DISABLE_BACKEND=1` opts into control-plane-only
+//! endpoints.
 //!
 //! **What is real.** Every named resource family — models, endpoints, endpoint
 //! configs, training / processing / transform / labeling / compilation / AutoML
@@ -27,11 +42,17 @@
 //! `ValidationException` / `ResourceNotFound` / `ResourceInUse`.
 //!
 //! **Honest emulation choices (documented, not stubbed):**
-//! * This is the SageMaker **control plane** only. There is no ML execution
-//!   plane: training / processing / transform / AutoML / tuning jobs are
-//!   created, persisted and described, but no container is scheduled, no model
-//!   is trained, and no inference endpoint serves traffic. Jobs and endpoints
-//!   are not advanced through a live lifecycle by a background scheduler.
+//! * Training / processing / transform / AutoML / tuning jobs are created,
+//!   persisted and described, but no container is scheduled and no model is
+//!   trained; jobs are not advanced through a live lifecycle by a background
+//!   scheduler. Only endpoints (and the runtime API) run containers.
+//! * Endpoint gaps: containers get no execution-role credentials, `S3Prefix`
+//!   model data and multi-model `TargetModel` loading are not emulated,
+//!   inference components run no containers of their own, response streams are
+//!   delivered once the container finishes, queued async requests do not
+//!   survive a restart, `IncludeInferenceResponseIn` is ignored, there is no
+//!   Kubernetes backend, and CloudFormation-created endpoints start no
+//!   containers.
 //! * Timestamps are emitted as awsJson1.1 epoch-second JSON numbers.
 //! * A handful of resources whose `Describe*` identifier is a service-minted
 //!   Id / ARN distinct from the create-time Name (e.g. `Domain`, `ImageVersion`,

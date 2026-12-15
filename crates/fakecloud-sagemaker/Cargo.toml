@@ -1,6 +1,6 @@
 [package]
 name = "fakecloud-sagemaker"
-description = "Amazon SageMaker control plane implementation for FakeCloud"
+description = "Amazon SageMaker control plane and SageMaker Runtime implementation for FakeCloud"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
