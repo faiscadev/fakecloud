@@ -17,11 +17,14 @@ use serde_json::{Map, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
 use fakecloud_aws::arn::Arn;
+use fakecloud_core::delivery::DeliveryBus;
 use fakecloud_core::service::{AwsRequest, AwsResponse, AwsService, AwsServiceError};
 use fakecloud_persistence::SnapshotStore;
 
 use crate::generated::{OpMeta, Verb, OPS};
 use crate::persistence::save_snapshot;
+use crate::runtime::containers::EndpointRuntime;
+use crate::runtime::lifecycle::Lifecycle;
 use crate::state::SharedSageMakerState;
 
 mod actions;
@@ -56,6 +59,9 @@ pub struct SageMakerService {
     pub(crate) state: SharedSageMakerState,
     snapshot_store: Option<Arc<dyn SnapshotStore>>,
     snapshot_lock: Arc<AsyncMutex<()>>,
+    /// Drives endpoint containers; `None` when no container runtime is
+    /// available, which leaves endpoints control-plane only.
+    pub(crate) lifecycle: Option<Arc<Lifecycle>>,
 }
 
 impl SageMakerService {
@@ -64,7 +70,19 @@ impl SageMakerService {
             state,
             snapshot_store: None,
             snapshot_lock: Arc::new(AsyncMutex::new(())),
+            lifecycle: None,
         }
+    }
+
+    /// Run endpoints' containers on `runtime`, reading model artifacts from
+    /// `bus`'s S3.
+    pub fn with_endpoint_runtime(
+        mut self,
+        runtime: Arc<EndpointRuntime>,
+        bus: Option<Arc<DeliveryBus>>,
+    ) -> Self {
+        self.lifecycle = Some(Arc::new(Lifecycle::new(runtime, bus)));
+        self
     }
 
     pub fn with_snapshot_store(mut self, store: Arc<dyn SnapshotStore>) -> Self {

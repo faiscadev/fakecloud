@@ -109,6 +109,7 @@ pub(crate) struct ResetServiceStates {
         fakecloud_resource_groups_tagging::SharedResourceGroupsTaggingState,
     pub s3tables: fakecloud_s3tables::SharedS3TablesState,
     pub sagemaker: fakecloud_sagemaker::SharedSageMakerState,
+    pub sagemaker_runtime: Option<Arc<fakecloud_sagemaker::EndpointRuntime>>,
     pub serverlessrepo: fakecloud_serverlessrepo::SharedServerlessRepoState,
     pub servicediscovery: fakecloud_servicediscovery::SharedServiceDiscoveryState,
     pub shield: fakecloud_shield::SharedShieldState,
@@ -202,7 +203,7 @@ pub(crate) fn reset_services(s: ResetServiceStates) -> Vec<ServiceReset> {
             s.resource_groups_tagging,
         ),
         ServiceReset::multi_account(&["s3tables"], "s3tables", s.s3tables),
-        ServiceReset::multi_account(&["sagemaker"], "sagemaker", s.sagemaker),
+        sagemaker_reset(s.sagemaker, s.sagemaker_runtime),
         ServiceReset::multi_account(&["serverlessrepo"], "serverlessrepo", s.serverlessrepo),
         ServiceReset::multi_account(
             &["servicediscovery"],
@@ -423,6 +424,45 @@ fn destroy_domains(
             }
         });
     }
+}
+
+/// SageMaker: an endpoint's inference containers go with its row. A tracked
+/// endpoint whose row is already gone is still removed by a full reset; an
+/// account reset reaches the tracked ones whose ARN names the account
+/// (`arn:aws:sagemaker:<region>:<account>:endpoint/<name>`).
+fn sagemaker_reset(
+    state: fakecloud_sagemaker::SharedSageMakerState,
+    runtime: Option<Arc<fakecloud_sagemaker::EndpointRuntime>>,
+) -> ServiceReset {
+    let all = state.clone();
+    let all_rt = runtime.clone();
+    ServiceReset::new(
+        &["sagemaker"],
+        "sagemaker",
+        move |teardown| {
+            all.write().reset();
+            if let Some(rt) = all_rt.clone() {
+                teardown.push(async move {
+                    for key in rt.tracked_endpoints() {
+                        rt.teardown(&key).await;
+                    }
+                });
+            }
+        },
+        move |account_id, teardown| {
+            state.write().reset_account(account_id);
+            if let Some(rt) = runtime.clone() {
+                let account = account_id.to_string();
+                teardown.push(async move {
+                    for key in rt.tracked_endpoints() {
+                        if key.split(':').nth(4) == Some(account.as_str()) {
+                            rt.teardown(&key).await;
+                        }
+                    }
+                });
+            }
+        },
+    )
 }
 
 /// OpenSearch / Elasticsearch: the domains' backing clusters go with their
@@ -688,6 +728,7 @@ impl ResetServiceStates {
             resource_groups_tagging: ma(),
             s3tables: ma(),
             sagemaker: ma(),
+            sagemaker_runtime: None,
             serverlessrepo: ma(),
             servicediscovery: ma(),
             shield: ma(),

@@ -1,0 +1,316 @@
+//! Endpoint status transitions driven by the container runtime.
+//!
+//! `CreateEndpoint`, `UpdateEndpoint` and `UpdateEndpointWeightsAndCapacities`
+//! record the new configuration and put the endpoint in `Creating` /
+//! `Updating`; a detached task then converges the containers on what the
+//! stored records say and settles the status:
+//!
+//! * success: `InService`, no `FailureReason`;
+//! * a failed create: `Failed` with the `FailureReason`;
+//! * a failed update: AWS rolls back, so the endpoint returns to `InService`
+//!   on its previous configuration (still served by the previous containers,
+//!   which a failed pass leaves alone) with the `FailureReason` set.
+//!
+//! One task runs per endpoint. A change that arrives while it runs marks the
+//! endpoint dirty and the task converges again before settling, so the status
+//! never reports `InService` for a configuration that is not yet running.
+//!
+//! Without a container runtime an endpoint is control-plane only: it reports
+//! `InService` as soon as the record is written, and invoking it answers
+//! `ServiceUnavailable`.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use serde_json::{Map, Value};
+
+use fakecloud_core::delivery::DeliveryBus;
+use fakecloud_persistence::SnapshotHook;
+
+use super::containers::{parse_s3_uri, EndpointRuntime, ModelArtifacts};
+use super::spec::endpoint_spec;
+use crate::state::{SageMakerData, SharedSageMakerState};
+
+/// `FailureReason` is at most 1024 characters in the model.
+const MAX_FAILURE_REASON: usize = 1024;
+
+/// Reads model artifacts from fakecloud's own S3.
+pub struct BusArtifacts(pub Arc<DeliveryBus>);
+
+impl ModelArtifacts for BusArtifacts {
+    fn fetch(&self, account: &str, s3_uri: &str) -> Result<Vec<u8>, String> {
+        let (bucket, key) =
+            parse_s3_uri(s3_uri).ok_or_else(|| format!("'{s3_uri}' is not an s3:// object URI"))?;
+        self.0.get_object_from_s3(account, bucket, key)
+    }
+}
+
+/// Artifacts for a service wired to no S3: every fetch fails with that reason.
+struct NoArtifacts;
+
+impl ModelArtifacts for NoArtifacts {
+    fn fetch(&self, _account: &str, _s3_uri: &str) -> Result<Vec<u8>, String> {
+        Err("S3 is not available to fetch model data from".to_string())
+    }
+}
+
+/// What a failed update restores.
+#[derive(Debug, Clone)]
+pub struct Rollback {
+    pub config_name: Option<Value>,
+    pub variants: Option<Value>,
+}
+
+impl Rollback {
+    /// What `endpoint` is running now.
+    pub fn of(endpoint: &Value) -> Self {
+        Self {
+            config_name: endpoint.get("EndpointConfigName").cloned(),
+            variants: endpoint.get("ProductionVariants").cloned(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Convergence {
+    running: HashSet<String>,
+    dirty: HashSet<String>,
+}
+
+/// The endpoint lifecycle driver.
+pub struct Lifecycle {
+    runtime: Arc<EndpointRuntime>,
+    artifacts: Arc<dyn ModelArtifacts>,
+    convergence: Mutex<Convergence>,
+}
+
+impl Lifecycle {
+    pub fn new(runtime: Arc<EndpointRuntime>, bus: Option<Arc<DeliveryBus>>) -> Self {
+        let artifacts: Arc<dyn ModelArtifacts> = match bus {
+            Some(bus) => Arc::new(BusArtifacts(bus)),
+            None => Arc::new(NoArtifacts),
+        };
+        Self {
+            runtime,
+            artifacts,
+            convergence: Mutex::new(Convergence::default()),
+        }
+    }
+
+    pub fn runtime(&self) -> &Arc<EndpointRuntime> {
+        &self.runtime
+    }
+
+    /// Converge `name`'s containers on its stored configuration in the
+    /// background. `rollback` is what a failed update restores (`None` for a
+    /// create). Must not be called holding the SageMaker state lock.
+    pub fn request(
+        self: &Arc<Self>,
+        state: &SharedSageMakerState,
+        persist: Option<SnapshotHook>,
+        account: &str,
+        region: &str,
+        name: &str,
+        rollback: Option<Rollback>,
+    ) {
+        let key = endpoint_key(state, account, region, name);
+        {
+            let mut c = self.convergence.lock();
+            if !c.running.insert(key.clone()) {
+                c.dirty.insert(key);
+                return;
+            }
+        }
+        let this = self.clone();
+        let state = state.clone();
+        let (account, region, name) = (account.to_string(), region.to_string(), name.to_string());
+        tokio::spawn(async move {
+            this.run(state, persist, key, account, region, name, rollback)
+                .await;
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &self,
+        state: SharedSageMakerState,
+        persist: Option<SnapshotHook>,
+        key: String,
+        account: String,
+        region: String,
+        name: String,
+        rollback: Option<Rollback>,
+    ) {
+        loop {
+            // `None`: the endpoint was deleted while this ran.
+            let spec = {
+                let g = state.read();
+                g.get(&account)
+                    .filter(|d| d.resolve_key("Endpoint", &name).is_some())
+                    .map(|d| endpoint_spec(d, &account, &region, &name))
+            };
+            let Some(spec) = spec else {
+                self.finish(&key);
+                self.runtime.teardown(&key).await;
+                return;
+            };
+            let outcome = match &spec {
+                Ok(spec) => self
+                    .runtime
+                    .converge(&key, spec, self.artifacts.as_ref())
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(reason) => Err(reason.clone()),
+            };
+            // A change that arrived during the pass needs another one before
+            // the endpoint can report a settled status. Settling under the
+            // convergence lock keeps a racing request from being overwritten.
+            {
+                let mut c = self.convergence.lock();
+                if c.dirty.remove(&key) {
+                    continue;
+                }
+                if !self.settle(
+                    &state,
+                    &account,
+                    &region,
+                    &name,
+                    &spec,
+                    outcome,
+                    rollback.as_ref(),
+                ) {
+                    // The configuration changed under the pass: converge on it.
+                    continue;
+                }
+                c.running.remove(&key);
+            }
+            if let Some(persist) = &persist {
+                persist().await;
+            }
+            // A delete that raced the settle leaves containers behind.
+            let gone = state
+                .read()
+                .get(&account)
+                .is_none_or(|d| d.resolve_key("Endpoint", &name).is_none());
+            if gone {
+                self.runtime.teardown(&key).await;
+            }
+            return;
+        }
+    }
+
+    fn finish(&self, key: &str) {
+        let mut c = self.convergence.lock();
+        c.running.remove(key);
+        c.dirty.remove(key);
+    }
+
+    /// Record the outcome of a pass that converged `spec`. `false` when the
+    /// stored configuration no longer matches `spec`: nothing is recorded and
+    /// the caller converges again.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &self,
+        state: &SharedSageMakerState,
+        account: &str,
+        region: &str,
+        name: &str,
+        spec: &Result<super::spec::EndpointSpec, String>,
+        outcome: Result<(), String>,
+        rollback: Option<&Rollback>,
+    ) -> bool {
+        let mut g = state.write();
+        let Some(data) = g.get_mut(account) else {
+            return true;
+        };
+        if endpoint_spec(data, account, region, name) != *spec {
+            return false;
+        }
+        let Some(record) = data
+            .resolve_key("Endpoint", name)
+            .and_then(|k| data.get_resource_mut("Endpoint", &k))
+            .and_then(Value::as_object_mut)
+        else {
+            return true;
+        };
+        match outcome {
+            Ok(()) => set_status(record, "InService", None),
+            Err(reason) => {
+                let reason = truncate(&reason);
+                match rollback {
+                    Some(prev) => {
+                        restore(record, prev);
+                        set_status(record, "InService", Some(&reason));
+                    }
+                    None => set_status(record, "Failed", Some(&reason)),
+                }
+            }
+        }
+        true
+    }
+
+    /// Tear down `name`'s containers (a deleted endpoint).
+    pub fn teardown(&self, key: String) {
+        let runtime = self.runtime.clone();
+        tokio::spawn(async move { runtime.teardown(&key).await });
+    }
+}
+
+/// The key endpoint `name` is tracked under: its ARN.
+pub fn endpoint_key(
+    state: &SharedSageMakerState,
+    account: &str,
+    region: &str,
+    name: &str,
+) -> String {
+    state
+        .read()
+        .get(account)
+        .and_then(|d| endpoint_arn(d, name))
+        .unwrap_or_else(|| crate::service::sagemaker_arn(region, account, "endpoint", name))
+}
+
+/// The ARN stored on endpoint `name`'s record.
+pub fn endpoint_arn(data: &SageMakerData, name: &str) -> Option<String> {
+    data.resolve_key("Endpoint", name)
+        .and_then(|k| data.get_resource("Endpoint", &k))
+        .and_then(|r| r.get("EndpointArn"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Record a status (and `FailureReason`) on an endpoint.
+pub fn set_status(record: &mut Map<String, Value>, status: &str, failure: Option<&str>) {
+    record.insert("EndpointStatus".into(), Value::String(status.to_string()));
+    record.insert("LastModifiedTime".into(), crate::service::now_epoch());
+    match failure {
+        Some(reason) => {
+            record.insert("FailureReason".into(), Value::String(reason.to_string()));
+        }
+        None => {
+            record.remove("FailureReason");
+        }
+    }
+}
+
+fn restore(record: &mut Map<String, Value>, prev: &Rollback) {
+    if let Some(name) = &prev.config_name {
+        record.insert("EndpointConfigName".into(), name.clone());
+    }
+    match &prev.variants {
+        Some(v) => {
+            record.insert("ProductionVariants".into(), v.clone());
+        }
+        None => {
+            record.remove("ProductionVariants");
+        }
+    }
+}
+
+fn truncate(reason: &str) -> String {
+    reason.chars().take(MAX_FAILURE_REASON).collect()
+}
+
+#[cfg(test)]
+mod tests;

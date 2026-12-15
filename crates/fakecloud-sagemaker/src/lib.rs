@@ -45,6 +45,7 @@ pub mod service;
 pub mod state;
 pub mod validate;
 
+pub use runtime::containers::{EndpointRuntime, DISABLE_ENV as BACKEND_DISABLE_ENV};
 pub use service::{SageMakerService, SAGEMAKER_ACTIONS};
 pub use state::{
     SageMakerData, SageMakerSnapshot, SharedSageMakerState, SAGEMAKER_SNAPSHOT_SCHEMA_VERSION,

@@ -13,12 +13,23 @@
 //! `ModelError`, `ModelNotReadyException`, `ServiceUnavailable`,
 //! `InternalFailure` and `InternalDependencyException`.
 
+use std::sync::Arc;
+
 use http::{Method, StatusCode};
+use serde_json::Value;
 
 use fakecloud_core::service::{AwsRequest, AwsResponse, AwsServiceError};
 
-use crate::service::SageMakerService;
+use crate::service::{Ctx, SageMakerService};
 
+use containers::EndpointRuntime;
+use lifecycle::Lifecycle;
+
+pub mod containers;
+pub mod lifecycle;
+pub mod spec;
+#[cfg(test)]
+pub(crate) mod testing;
 pub(crate) mod validate;
 
 use validate::{header, validation_error};
@@ -78,6 +89,102 @@ fn endpoint_not_found(name: &str, account: &str) -> AwsServiceError {
 }
 
 impl SageMakerService {
+    /// The endpoint lifecycle driver, `None` without a container runtime.
+    pub(crate) fn lifecycle(&self) -> Option<&Arc<Lifecycle>> {
+        self.lifecycle.as_ref()
+    }
+
+    /// The container runtime endpoints run on, if there is one.
+    pub fn endpoint_runtime(&self) -> Option<&Arc<EndpointRuntime>> {
+        self.lifecycle.as_ref().map(|l| l.runtime())
+    }
+
+    /// Converge endpoint `name`'s containers on its stored configuration, in
+    /// the background. Must not be called holding the state lock.
+    pub(crate) fn start_convergence(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        rollback: Option<lifecycle::Rollback>,
+    ) {
+        if let Some(l) = &self.lifecycle {
+            l.request(
+                &self.state,
+                self.snapshot_hook(),
+                &ctx.account,
+                &ctx.region,
+                name,
+                rollback,
+            );
+        }
+    }
+
+    /// Remove a deleted endpoint's containers in the background.
+    pub(crate) fn teardown_endpoint(&self, key: String) {
+        if let Some(l) = &self.lifecycle {
+            l.teardown(key);
+        }
+    }
+
+    /// Bring back the containers of endpoints a previous process left in
+    /// service (or mid-bring-up): none survive a restart, so each is
+    /// converged again, `Updating` until it answers.
+    pub fn recover_persisted_endpoints(&self) {
+        let Some(l) = &self.lifecycle else {
+            return;
+        };
+        let mut todo: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut g = self.state.write();
+            for (account, data) in g.iter_mut() {
+                for (name, record) in data.list_resource_entries("Endpoint") {
+                    let status = record.get("EndpointStatus").and_then(Value::as_str);
+                    let live = matches!(
+                        status,
+                        None | Some(
+                            "InService"
+                                | "Creating"
+                                | "Updating"
+                                | "SystemUpdating"
+                                | "RollingBack"
+                        )
+                    );
+                    if !live {
+                        continue;
+                    }
+                    let region = record
+                        .get("EndpointArn")
+                        .and_then(Value::as_str)
+                        .and_then(|arn| arn.split(':').nth(3))
+                        .unwrap_or("us-east-1")
+                        .to_string();
+                    if let Some(obj) = data
+                        .get_resource_mut("Endpoint", &name)
+                        .and_then(Value::as_object_mut)
+                    {
+                        let next = if status == Some("Creating") {
+                            "Creating"
+                        } else {
+                            "Updating"
+                        };
+                        lifecycle::set_status(obj, next, None);
+                    }
+                    todo.push((account.to_string(), region, name));
+                }
+            }
+        }
+        for (account, region, name) in todo {
+            l.request(
+                &self.state,
+                self.snapshot_hook(),
+                &account,
+                &region,
+                &name,
+                None,
+            );
+        }
+    }
+
     /// Handle a SageMaker Runtime request (one routed without an
     /// `X-Amz-Target`).
     pub(crate) async fn handle_runtime(
