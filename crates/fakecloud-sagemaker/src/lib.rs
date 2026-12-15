@@ -3,10 +3,11 @@
 //! inference containers.
 //!
 //! The full ~404-operation Amazon SageMaker Smithy model (SDK id `SageMaker`,
-//! SigV4 signing name `sagemaker`, awsJson1.1 protocol). Every request is a
-//! `POST /` whose operation is selected by the `X-Amz-Target: SageMaker.<Op>`
-//! header, with all inputs carried in the JSON body (no HTTP path / label /
-//! query bindings). The operation table, per-operation input constraints,
+//! SigV4 signing name `sagemaker`, awsJson1.1 protocol). Every control-plane
+//! request is a `POST /` whose operation is selected by the
+//! `X-Amz-Target: SageMaker.<Op>` header, with all inputs carried in the JSON
+//! body (no HTTP path / label / query bindings); the runtime API below is
+//! restJson1 and routed by path instead. The operation table, per-operation input constraints,
 //! output member shapes, list element shapes, resource families and identifier
 //! members are generated from the Smithy model (see `src/generated.rs`,
 //! produced by `scripts/generate-sagemaker-tables.py`), so the control plane
@@ -15,8 +16,9 @@
 //! **Endpoints run containers.** With a container runtime (Docker / Podman)
 //! `CreateEndpoint` / `UpdateEndpoint` start the model's inference containers
 //! ([`runtime::lifecycle`], [`runtime::containers`]): the endpoint is
-//! `Creating` / `Updating` until they answer `GET /ping`, then `InService`, or
-//! `Failed` (a failed update rolls back) with a `FailureReason`. The SageMaker
+//! `Creating` / `Updating` until they answer `GET /ping`, then `InService`. A
+//! failed create ends `Failed` with a `FailureReason`; a failed update rolls
+//! back to the previous configuration and only sets the `FailureReason`. The SageMaker
 //! Runtime operations (`InvokeEndpoint`, `InvokeEndpointWithResponseStream`,
 //! `InvokeEndpointAsync`, restJson1) share the `sagemaker` signing scope and
 //! are told apart from the control plane by the missing `X-Amz-Target`; they

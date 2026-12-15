@@ -479,6 +479,10 @@ async fn a_later_update_that_fails_returns_to_what_the_earlier_pass_started() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The first bring-up must still be running, or the update would not join
+    // it and the test would prove nothing.
+    assert_eq!(fake.calls("create").len(), 1);
+    assert_eq!(status(&describe(&svc, "ep").await), "Creating");
     // Lands while the first bring-up runs, so it joins that task.
     ok(
         &svc,
