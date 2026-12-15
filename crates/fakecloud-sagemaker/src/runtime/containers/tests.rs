@@ -263,7 +263,7 @@ async fn model_artifacts_are_copied_into_the_container_before_it_starts() {
     let cp = log.iter().position(|l| l.starts_with("cp ")).expect("cp");
     let start = log.iter().position(|l| l.starts_with("start")).unwrap();
     assert!(cp < start, "{log:?}");
-    assert!(log[cp].ends_with("cid1:/opt/ml/model"), "{}", log[cp]);
+    assert!(log[cp].ends_with("cid1:/"), "{}", log[cp]);
 }
 
 #[tokio::test]
@@ -386,14 +386,17 @@ fn a_tarball_is_extracted_and_a_plain_object_is_placed_by_name() {
         "ignored",
     )
     .unwrap();
-    assert_eq!(std::fs::read(dir.path().join("model.bin")).unwrap(), b"abc");
     assert_eq!(
-        std::fs::read(dir.path().join("code/inference.py")).unwrap(),
+        std::fs::read(dir.path().join("opt/ml/model/model.bin")).unwrap(),
+        b"abc"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("opt/ml/model/code/inference.py")).unwrap(),
         b"print(1)"
     );
     let plain = lay_out_model(b"raw", false, "weights.bin").unwrap();
     assert_eq!(
-        std::fs::read(plain.path().join("weights.bin")).unwrap(),
+        std::fs::read(plain.path().join("opt/ml/model/weights.bin")).unwrap(),
         b"raw"
     );
 }

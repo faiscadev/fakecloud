@@ -1223,7 +1223,11 @@ async fn main() {
             "SageMaker endpoint containers enabled via container runtime"
         );
     } else {
-        degraded_runtimes.push("SageMaker (control-plane-only endpoints, no inference containers)");
+        degraded_runtimes.push(if fakecloud_sagemaker::backend_disabled() {
+            "SageMaker (control-plane-only endpoints, no inference containers)"
+        } else {
+            "SageMaker (CreateEndpoint fails, no inference containers)"
+        });
     }
     // Amazon MSK (Kafka) backing-broker runtime (Docker/Podman). Constructed
     // here so the degraded-runtimes banner reports it; attached to the
@@ -7399,6 +7403,9 @@ async fn main() {
     let mut sagemaker_service = fakecloud_sagemaker::SageMakerService::new(sagemaker_state.clone());
     if let Some(store) = sagemaker_snapshot_store {
         sagemaker_service = sagemaker_service.with_snapshot_store(store);
+    }
+    if sagemaker_runtime.is_none() && fakecloud_sagemaker::backend_disabled() {
+        sagemaker_service = sagemaker_service.control_plane_only();
     }
     if let Some(rt) = &sagemaker_runtime {
         // Endpoint containers read their model artifacts from fakecloud's own

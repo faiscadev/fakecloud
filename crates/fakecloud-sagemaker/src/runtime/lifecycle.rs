@@ -265,7 +265,7 @@ impl Lifecycle {
                 let reason = truncate(&reason);
                 match rollback {
                     Some(prev) => {
-                        restore(record, prev);
+                        restore_record(record, prev);
                         set_status(record, "InService", Some(&reason));
                     }
                     None => set_status(record, "Failed", Some(&reason)),
@@ -319,7 +319,7 @@ pub fn set_status(record: &mut Map<String, Value>, status: &str, failure: Option
     }
 }
 
-fn restore(record: &mut Map<String, Value>, prev: &Rollback) {
+pub(crate) fn restore_record(record: &mut Map<String, Value>, prev: &Rollback) {
     if let Some(name) = &prev.config_name {
         record.insert("EndpointConfigName".into(), name.clone());
     }

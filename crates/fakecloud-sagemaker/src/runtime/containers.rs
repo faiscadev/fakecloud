@@ -32,6 +32,11 @@ use super::spec::{ContainerSpec, DeployedVariant, EndpointSpec, ModelData, Varia
 /// the terraform-provider acceptance harness, which asserts response formats.
 pub const DISABLE_ENV: &str = "FAKECLOUD_SAGEMAKER_DISABLE_BACKEND";
 
+/// Whether [`DISABLE_ENV`] asks for control-plane-only endpoints.
+pub fn backend_disabled() -> bool {
+    std::env::var(DISABLE_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// Budget for a container-CLI call that only touches the local daemon.
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a freshly started container gets to answer `GET /ping`. SageMaker
@@ -126,7 +131,7 @@ impl EndpointRuntime {
     /// `server_port` is the port the main fakecloud server bound to, needed to
     /// resolve ECR image URIs against the local registry.
     pub fn new(server_port: u16) -> Option<Self> {
-        if std::env::var(DISABLE_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        if backend_disabled() {
             return None;
         }
         let cli = fakecloud_core::container_net::detect_container_cli()?;
@@ -482,8 +487,11 @@ impl EndpointRuntime {
         model_dir: Option<&tempfile::TempDir>,
     ) -> Result<RunningContainer, String> {
         if let Some(dir) = model_dir {
-            let src = format!("{}/.", dir.path().display());
-            let dest = format!("{id}:{MODEL_DIR}");
+            // The tree under `dir` is `opt/ml/model/...`; copying `opt` into
+            // `/` creates whatever the image lacks of the path (`docker cp`
+            // needs the destination directory to exist).
+            let src = format!("{}", dir.path().join("opt").display());
+            let dest = format!("{id}:/");
             let out = self.cli_call(&["cp", &src, &dest]).await?;
             if !out.status.success() {
                 return Err(format!(
@@ -728,17 +736,19 @@ fn lay_out_model(
     compressed: bool,
     file_name: &str,
 ) -> Result<tempfile::TempDir, String> {
-    let dir = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+    let tmp = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+    let dir = tmp.path().join(MODEL_DIR.trim_start_matches('/'));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if compressed {
         let gz = flate2::read::GzDecoder::new(bytes);
         let mut archive = tar::Archive::new(gz);
         archive.set_preserve_permissions(true);
         // `unpack` refuses entries that would land outside `dir`.
-        archive.unpack(dir.path()).map_err(|e| e.to_string())?;
+        archive.unpack(&dir).map_err(|e| e.to_string())?;
     } else {
-        std::fs::write(dir.path().join(file_name), bytes).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(file_name), bytes).map_err(|e| e.to_string())?;
     }
-    Ok(dir)
+    Ok(tmp)
 }
 
 #[cfg(test)]

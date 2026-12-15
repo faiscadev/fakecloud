@@ -438,8 +438,8 @@ async fn failed_endpoints_are_not_recovered() {
 }
 
 #[tokio::test]
-async fn without_a_runtime_an_endpoint_is_control_plane_only() {
-    let svc = SageMakerService::new(shared_state());
+async fn without_a_runtime_an_endpoint_is_control_plane_only_when_asked() {
+    let svc = SageMakerService::new(shared_state()).control_plane_only();
     model(&svc, "m", "img").await;
     config(&svc, "cfg", "m", 1).await;
     ok(
@@ -458,6 +458,55 @@ async fn without_a_runtime_an_endpoint_is_control_plane_only() {
     .await;
     assert_eq!(status(&describe(&svc, "ep").await), "InService");
     ok(&svc, "DeleteEndpoint", json!({"EndpointName": "ep"})).await;
+}
+
+#[tokio::test]
+async fn without_a_runtime_creating_an_endpoint_fails() {
+    let svc = SageMakerService::new(shared_state());
+    model(&svc, "m", "img").await;
+    config(&svc, "cfg", "m", 1).await;
+    ok(
+        &svc,
+        "CreateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg"}),
+    )
+    .await;
+    let d = describe(&svc, "ep").await;
+    assert_eq!(status(&d), "Failed");
+    assert!(d["FailureReason"]
+        .as_str()
+        .unwrap()
+        .contains("No container runtime"));
+}
+
+#[tokio::test]
+async fn without_a_runtime_a_failed_update_keeps_the_old_configuration() {
+    let svc = SageMakerService::new(shared_state()).control_plane_only();
+    model(&svc, "m", "img").await;
+    config(&svc, "cfg", "m", 1).await;
+    config(&svc, "cfg2", "m", 2).await;
+    ok(
+        &svc,
+        "CreateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg"}),
+    )
+    .await;
+    // Switch to the runtime-less, not-opted-out behaviour mid-life by
+    // updating through a service sharing the same state.
+    let strict = SageMakerService::new(svc.state.clone());
+    ok(
+        &strict,
+        "UpdateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg2"}),
+    )
+    .await;
+    let d = describe(&strict, "ep").await;
+    assert_eq!(status(&d), "InService");
+    assert_eq!(d["EndpointConfigName"], "cfg");
+    assert!(d["FailureReason"]
+        .as_str()
+        .unwrap()
+        .contains("No container runtime"));
 }
 
 #[tokio::test]

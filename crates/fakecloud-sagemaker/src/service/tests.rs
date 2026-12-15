@@ -11,7 +11,7 @@ pub(super) fn svc() -> SageMakerService {
         "us-east-1",
         "",
     )));
-    SageMakerService::new(state)
+    SageMakerService::new(state).control_plane_only()
 }
 
 fn mk_req(action: &str, body: Value) -> AwsRequest {

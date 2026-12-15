@@ -62,6 +62,8 @@ pub struct SageMakerService {
     /// Drives endpoint containers; `None` when no container runtime is
     /// available, which leaves endpoints control-plane only.
     pub(crate) lifecycle: Option<Arc<Lifecycle>>,
+    /// Endpoints were asked to stay control-plane only (no containers ever).
+    pub(crate) control_plane_only: bool,
 }
 
 impl SageMakerService {
@@ -71,7 +73,16 @@ impl SageMakerService {
             snapshot_store: None,
             snapshot_lock: Arc::new(AsyncMutex::new(())),
             lifecycle: None,
+            control_plane_only: false,
         }
+    }
+
+    /// Keep endpoints control-plane only: they are `InService` as soon as they
+    /// are configured and no container ever runs. Without this (and without a
+    /// container runtime) creating an endpoint fails.
+    pub fn control_plane_only(mut self) -> Self {
+        self.control_plane_only = true;
+        self
     }
 
     /// Run endpoints' containers on `runtime`, reading model artifacts from

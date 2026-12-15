@@ -1427,6 +1427,9 @@ fn deployed_variant(variant: &Map<String, Value>, retained: Option<&Map<String, 
 /// which the endpoint reports the variants of the endpoint configuration it
 /// now runs (`DescribeEndpoint.ProductionVariants`), derived from that
 /// configuration's `ProductionVariants`.
+/// Why an endpoint cannot run without a container engine.
+const NO_RUNTIME: &str = "No container runtime is available: fakecloud needs Docker or Podman to run SageMaker endpoint containers (set FAKECLOUD_SAGEMAKER_DISABLE_BACKEND=1 to keep endpoints control-plane only).";
+
 fn deploy_endpoint(
     svc: &SageMakerService,
     ctx: &Ctx,
@@ -1490,14 +1493,29 @@ fn deploy_endpoint(
         if let Some(summaries) = summaries {
             obj.insert("ProductionVariants".to_string(), Value::Array(summaries));
         }
-        // With a container runtime the endpoint settles when its containers
-        // answer; without one it is control-plane only and reports in service.
-        let status = match (svc.lifecycle().is_some(), meta.op) {
-            (false, _) => "InService",
-            (true, "CreateEndpoint") => "Creating",
-            (true, _) => "Updating",
-        };
-        lifecycle::set_status(obj, status, None);
+        if svc.lifecycle().is_some() {
+            // The endpoint settles when its containers answer.
+            let status = if meta.op == "CreateEndpoint" {
+                "Creating"
+            } else {
+                "Updating"
+            };
+            lifecycle::set_status(obj, status, None);
+        } else if svc.control_plane_only {
+            // Explicitly control-plane only: nothing will ever run, so the
+            // endpoint is in service as soon as it is configured.
+            lifecycle::set_status(obj, "InService", None);
+        } else {
+            // No container runtime and no opt-out: the endpoint cannot run.
+            // A create fails; an update fails and keeps the old configuration.
+            match &rollback {
+                Some(prev) => {
+                    lifecycle::restore_record(obj, prev);
+                    lifecycle::set_status(obj, "InService", Some(NO_RUNTIME));
+                }
+                None => lifecycle::set_status(obj, "Failed", Some(NO_RUNTIME)),
+            }
+        }
     }
     drop(g);
     svc.start_convergence(ctx, &endpoint_name, rollback);

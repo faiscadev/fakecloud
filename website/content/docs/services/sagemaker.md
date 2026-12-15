@@ -141,8 +141,12 @@ ECS), an endpoint runs real inference containers:
   restart, persisted endpoints are brought back up (shown as `Updating` until
   they answer).
 
-With no container runtime, or with `FAKECLOUD_SAGEMAKER_DISABLE_BACKEND=1`,
-endpoints stay control-plane only: they report `InService` immediately and
+Without a container runtime, creating an endpoint is a hard failure: the
+endpoint goes `Failed` with a `FailureReason` saying no container runtime is
+available, and an `UpdateEndpoint` leaves the old configuration in service with
+that `FailureReason`. fakecloud logs this at startup. Set
+`FAKECLOUD_SAGEMAKER_DISABLE_BACKEND=1` to opt out explicitly: endpoints are
+then control-plane only, `InService` as soon as they are configured, and
 invoking one returns `ServiceUnavailable`.
 
 ## SageMaker Runtime
