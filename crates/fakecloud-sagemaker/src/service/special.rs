@@ -1511,7 +1511,7 @@ fn deploy_endpoint(
             match &rollback {
                 Some(prev) => {
                     lifecycle::restore_record(obj, prev);
-                    lifecycle::set_status(obj, "InService", Some(NO_RUNTIME));
+                    lifecycle::set_status(obj, prev.status(), Some(NO_RUNTIME));
                 }
                 None => lifecycle::set_status(obj, "Failed", Some(NO_RUNTIME)),
             }

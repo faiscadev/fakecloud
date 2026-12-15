@@ -183,6 +183,46 @@ async fn a_container_that_will_not_start_fails_the_endpoint() {
 }
 
 #[tokio::test]
+async fn a_failed_update_leaves_a_failed_endpoint_failed() {
+    let fake = Fake::start().await;
+    fake.flag("fail-start", "");
+    let svc = service_on(&fake, shared_state());
+    model(&svc, "m", "img").await;
+    config(&svc, "cfg", "m", 1).await;
+    config(&svc, "cfg2", "m", 2).await;
+    ok(
+        &svc,
+        "CreateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg"}),
+    )
+    .await;
+    assert_eq!(status(&settled(&svc, "ep").await), "Failed");
+
+    // Nothing serves, so an update that also fails does not make it
+    // `InService`: it stays `Failed` on its previous configuration.
+    ok(
+        &svc,
+        "UpdateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg2"}),
+    )
+    .await;
+    let d = settled(&svc, "ep").await;
+    assert_eq!(status(&d), "Failed", "{d}");
+    assert_eq!(d["EndpointConfigName"], "cfg");
+    assert!(d["FailureReason"].as_str().is_some());
+
+    // An update that works brings it into service.
+    std::fs::remove_file(fake.dir.join("fail-start")).unwrap();
+    ok(
+        &svc,
+        "UpdateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg2"}),
+    )
+    .await;
+    assert_eq!(status(&settled(&svc, "ep").await), "InService");
+}
+
+#[tokio::test]
 async fn a_successful_update_swaps_to_the_new_configuration() {
     let fake = Fake::start().await;
     let svc = service_on(&fake, shared_state());
@@ -508,6 +548,29 @@ async fn without_a_runtime_creating_an_endpoint_fails() {
         .as_str()
         .unwrap()
         .contains("No container runtime"));
+}
+
+#[tokio::test]
+async fn without_a_runtime_updating_a_failed_endpoint_leaves_it_failed() {
+    let svc = SageMakerService::new(shared_state());
+    model(&svc, "m", "img").await;
+    config(&svc, "cfg", "m", 1).await;
+    config(&svc, "cfg2", "m", 2).await;
+    ok(
+        &svc,
+        "CreateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg"}),
+    )
+    .await;
+    ok(
+        &svc,
+        "UpdateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg2"}),
+    )
+    .await;
+    let d = describe(&svc, "ep").await;
+    assert_eq!(status(&d), "Failed");
+    assert_eq!(d["EndpointConfigName"], "cfg");
 }
 
 #[tokio::test]

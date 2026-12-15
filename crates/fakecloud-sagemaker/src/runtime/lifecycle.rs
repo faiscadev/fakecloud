@@ -60,6 +60,9 @@ impl ModelArtifacts for NoArtifacts {
 pub struct Rollback {
     pub config_name: Option<Value>,
     pub variants: Option<Value>,
+    /// Whether the endpoint was `Failed` before the update: it has nothing
+    /// serving, so a failed update leaves it `Failed`, not `InService`.
+    pub was_failed: bool,
 }
 
 impl Rollback {
@@ -68,6 +71,16 @@ impl Rollback {
         Self {
             config_name: endpoint.get("EndpointConfigName").cloned(),
             variants: endpoint.get("ProductionVariants").cloned(),
+            was_failed: endpoint.get("EndpointStatus").and_then(Value::as_str) == Some("Failed"),
+        }
+    }
+
+    /// The status an endpoint returns to when its update fails.
+    pub fn status(&self) -> &'static str {
+        if self.was_failed {
+            "Failed"
+        } else {
+            "InService"
         }
     }
 }
@@ -280,7 +293,7 @@ impl Lifecycle {
                 match rollback {
                     Some(prev) => {
                         restore_record(record, prev);
-                        set_status(record, "InService", Some(&reason));
+                        set_status(record, prev.status(), Some(&reason));
                     }
                     None => set_status(record, "Failed", Some(&reason)),
                 }
