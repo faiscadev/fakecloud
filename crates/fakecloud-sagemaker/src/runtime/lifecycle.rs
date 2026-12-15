@@ -178,15 +178,27 @@ impl Lifecycle {
         account: String,
         region: String,
         name: String,
-        rollback: Option<Rollback>,
+        mut rollback: Option<Rollback>,
     ) {
         loop {
-            // `None`: the endpoint was deleted while this ran.
-            let spec = {
+            // `None`: the endpoint was deleted while this ran. The snapshot
+            // is what this pass converges on: if it succeeds it is what runs,
+            // and so what a later change that fails must go back to.
+            let (spec, serving) = {
                 let g = state.read();
-                g.get(&account)
-                    .filter(|d| d.resolve_key("Endpoint", &name).is_some())
-                    .map(|d| endpoint_spec(d, &account, &region, &name))
+                let found = g
+                    .get(&account)
+                    .filter(|d| d.resolve_key("Endpoint", &name).is_some());
+                (
+                    found.map(|d| endpoint_spec(d, &account, &region, &name)),
+                    found
+                        .and_then(|d| d.resolve_key("Endpoint", &name))
+                        .and_then(|k| found.and_then(|d| d.get_resource("Endpoint", &k)))
+                        .map(|r| Rollback {
+                            was_failed: false,
+                            ..Rollback::of(r)
+                        }),
+                )
             };
             let Some(spec) = spec else {
                 self.finish(&key);
@@ -206,7 +218,13 @@ impl Lifecycle {
             // convergence lock keeps a racing request from being overwritten.
             {
                 let mut c = self.convergence.lock();
+                let converged = outcome.is_ok();
                 if c.dirty.remove(&key) {
+                    // A later change replaces the baseline a failure returns
+                    // to: when this pass worked, what it converged is running.
+                    if converged {
+                        rollback = serving;
+                    }
                     continue;
                 }
                 if !self.settle(
@@ -219,6 +237,9 @@ impl Lifecycle {
                     rollback.as_ref(),
                 ) {
                     // The configuration changed under the pass: converge on it.
+                    if converged {
+                        rollback = serving;
+                    }
                     continue;
                 }
                 c.running.remove(&key);

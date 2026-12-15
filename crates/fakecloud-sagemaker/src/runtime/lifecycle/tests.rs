@@ -459,6 +459,44 @@ async fn a_change_during_bring_up_converges_on_the_latest_configuration() {
 }
 
 #[tokio::test]
+async fn a_later_update_that_fails_returns_to_what_the_earlier_pass_started() {
+    let fake = Fake::start().await;
+    fake.flag("slow-create", "");
+    let svc = service_on(&fake, shared_state());
+    model(&svc, "m1", "img:1").await;
+    config(&svc, "cfg1", "m1", 1).await;
+    // The second configuration names a model that does not exist.
+    config(&svc, "cfg-bad", "no-such-model", 1).await;
+    ok(
+        &svc,
+        "CreateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg1"}),
+    )
+    .await;
+    for _ in 0..200 {
+        if !fake.calls("create").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Lands while the first bring-up runs, so it joins that task.
+    ok(
+        &svc,
+        "UpdateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg-bad"}),
+    )
+    .await;
+
+    // The first configuration came up and is serving; the update failed, so
+    // the endpoint goes back to it, not to `Failed` (the create's baseline).
+    let d = settled(&svc, "ep").await;
+    assert_eq!(status(&d), "InService", "{d}");
+    assert_eq!(d["EndpointConfigName"], "cfg1");
+    assert!(d["FailureReason"].as_str().is_some(), "{d}");
+    assert_eq!(fake.rt.instance_count(ARN, "AllTraffic"), 1);
+}
+
+#[tokio::test]
 async fn endpoints_in_service_are_brought_back_after_a_restart() {
     let fake = Fake::start().await;
     let state = shared_state();
