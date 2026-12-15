@@ -53,7 +53,7 @@ pub const COMMON_ERRORS: &[&str] = &[
 ];
 
 pub struct SageMakerService {
-    state: SharedSageMakerState,
+    pub(crate) state: SharedSageMakerState,
     snapshot_store: Option<Arc<dyn SnapshotStore>>,
     snapshot_lock: Arc<AsyncMutex<()>>,
 }
@@ -104,6 +104,12 @@ impl AwsService for SageMakerService {
     }
 
     async fn handle(&self, req: AwsRequest) -> Result<AwsResponse, AwsServiceError> {
+        // A control-plane request always carries `X-Amz-Target`; one without
+        // an operation is a SageMaker Runtime request (restJson1, routed by
+        // path), which shares this service's `sagemaker` signing scope.
+        if req.action.is_empty() {
+            return self.handle_runtime(req).await;
+        }
         let Some(meta) = OPS.iter().find(|m| m.op == req.action) else {
             return Err(AwsServiceError::action_not_implemented(
                 "sagemaker",

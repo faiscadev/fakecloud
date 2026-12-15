@@ -40,6 +40,7 @@
 
 pub mod generated;
 pub mod persistence;
+pub mod runtime;
 pub mod service;
 pub mod state;
 pub mod validate;

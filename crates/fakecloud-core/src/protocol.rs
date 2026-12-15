@@ -50,6 +50,13 @@ const REST_XML_SERVICES: &[&str] = &["s3", "cloudfront", "route53"];
 
 /// Services that use REST protocol with JSON responses (detected from SigV4 credential scope).
 const REST_JSON_SERVICES: &[&str] = &[
+    // Amazon SageMaker Runtime (`InvokeEndpoint*`): restJson1 data plane. Its
+    // SDK signs with the same `sagemaker` scope as the awsJson1.1 control
+    // plane. The control plane always names its operation in `X-Amz-Target`,
+    // which `detect_service` honours first, so a `sagemaker`-signed request
+    // reaching this list is a runtime request, routed by its
+    // `/endpoints/{EndpointName}/...` path.
+    "sagemaker",
     "managedblockchain",
     "lambda",
     "ses",
@@ -438,6 +445,7 @@ const LOCALSTACK_SUFFIX: &str = ".localhost.localstack.cloud";
 fn host_label_service(label: &str) -> String {
     match label {
         "email" => "ses".to_string(),
+        "sagemaker-runtime" => "sagemaker".to_string(),
         other => other.to_string(),
     }
 }
@@ -733,6 +741,13 @@ fn parse_aws_prefix(prefix: &str) -> Option<RoutingHost> {
             region: region.to_string(),
             bucket: None,
         }),
+        // `runtime.sagemaker.<region>` — SageMaker Runtime's endpoint, served
+        // by the `sagemaker` service alongside the control plane.
+        ["runtime", "sagemaker", region] => Some(RoutingHost {
+            service: "sagemaker".to_string(),
+            region: region.to_string(),
+            bucket: None,
+        }),
         _ => None,
     }
 }
@@ -1013,6 +1028,10 @@ pub(crate) fn extract_service_from_auth(headers: &HeaderMap) -> Option<String> {
 fn normalize_service_name(service: &str) -> &str {
     match service {
         "bedrock-runtime" => "bedrock",
+        // The SageMaker Runtime SDK signs as `sagemaker`, the control plane's
+        // scope; tools driven by the Smithy endpoint prefix (including the
+        // conformance probe) send `sagemaker-runtime`. One service serves both.
+        "sagemaker-runtime" => "sagemaker",
         // Real AWS API Gateway V2 SDK signs with `apigateway` as the SigV4
         // service (per the model's `aws.api#service.endpointPrefix`), but
         // tools driven by the Smithy service shape name (including our own
@@ -1816,6 +1835,93 @@ mod tests {
         let body = Bytes::new();
         let detected = detect_service(&headers, &query, &body).unwrap();
         assert_eq!(detected.service, "bedrock");
+        assert_eq!(detected.protocol, AwsProtocol::RestJson);
+    }
+
+    fn sagemaker_signed_headers(scope_service: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!(
+                "AWS4-HMAC-SHA256 \
+                 Credential=AKID/20240101/us-east-1/{scope_service}/aws4_request, \
+                 SignedHeaders=host, Signature=abc"
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn sagemaker_runtime_request_signed_as_sagemaker_routes_as_rest_json() {
+        // The SageMaker Runtime SDK signs as `sagemaker`, the control plane's
+        // scope, and sends no `X-Amz-Target`: it is a restJson1 request.
+        let detected = detect_service(
+            &sagemaker_signed_headers("sagemaker"),
+            &HashMap::new(),
+            &Bytes::from_static(b"{}"),
+        )
+        .unwrap();
+        assert_eq!(detected.service, "sagemaker");
+        assert_eq!(detected.protocol, AwsProtocol::RestJson);
+        assert!(detected.action.is_empty());
+    }
+
+    #[test]
+    fn sagemaker_control_plane_target_still_wins_over_the_shared_scope() {
+        // The control plane signs as `sagemaker` too; its `X-Amz-Target` is
+        // checked first, so it stays awsJson1.1 with its operation named.
+        let mut headers = sagemaker_signed_headers("sagemaker");
+        headers.insert("x-amz-target", "SageMaker.ListEndpoints".parse().unwrap());
+        let detected = detect_service(&headers, &HashMap::new(), &Bytes::new()).unwrap();
+        assert_eq!(detected.service, "sagemaker");
+        assert_eq!(detected.action, "ListEndpoints");
+        assert_eq!(detected.protocol, AwsProtocol::Json);
+    }
+
+    #[test]
+    fn sagemaker_runtime_scope_alias_resolves_to_the_sagemaker_service() {
+        assert_eq!(normalize_service_name("sagemaker-runtime"), "sagemaker");
+        let detected = detect_service(
+            &sagemaker_signed_headers("sagemaker-runtime"),
+            &HashMap::new(),
+            &Bytes::new(),
+        )
+        .unwrap();
+        assert_eq!(detected.service, "sagemaker");
+        assert_eq!(detected.protocol, AwsProtocol::RestJson);
+    }
+
+    #[test]
+    fn sagemaker_runtime_hosts_route_to_sagemaker() {
+        for (host, region) in [
+            ("runtime.sagemaker.eu-west-1.amazonaws.com", "eu-west-1"),
+            (
+                "runtime.sagemaker.us-gov-west-1.amazonaws.com",
+                "us-gov-west-1",
+            ),
+            (
+                "sagemaker-runtime.us-east-2.localhost.localstack.cloud:4566",
+                "us-east-2",
+            ),
+        ] {
+            let routed = parse_routing_host(host).unwrap_or_else(|| panic!("{host} unrouted"));
+            assert_eq!(routed.service, "sagemaker", "{host}");
+            assert_eq!(routed.region, region, "{host}");
+            assert!(routed.bucket.is_none(), "{host}");
+        }
+    }
+
+    #[test]
+    fn sagemaker_runtime_host_alone_routes_an_unsigned_request() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "host",
+            "runtime.sagemaker.us-east-1.amazonaws.com".parse().unwrap(),
+        );
+        let detected = detect_service_headers_only(&headers, &HashMap::new()).unwrap();
+        assert_eq!(detected.service, "sagemaker");
         assert_eq!(detected.protocol, AwsProtocol::RestJson);
     }
 

@@ -1,0 +1,453 @@
+//! Amazon SageMaker Runtime (`InvokeEndpoint`, `InvokeEndpointAsync`,
+//! `InvokeEndpointWithResponseStream`): the restJson1 data plane that sends
+//! inference requests to the endpoints the control plane creates.
+//!
+//! The SageMaker Runtime SDK signs as `sagemaker`, the control plane's own
+//! scope, so one service answers both. The control plane always names its
+//! operation in `X-Amz-Target`; a request without one is a runtime request and
+//! is routed by method and path (`POST /endpoints/{EndpointName}/...`).
+//!
+//! The wire contract is the Smithy model in `aws-models/sagemaker-runtime.json`:
+//! the endpoint name is an `@httpLabel`, every other input is an `@httpHeader`
+//! (or the raw payload), and the errors are the model's `ValidationError`,
+//! `ModelError`, `ModelNotReadyException`, `ServiceUnavailable`,
+//! `InternalFailure` and `InternalDependencyException`.
+
+use http::{Method, StatusCode};
+
+use fakecloud_core::service::{AwsRequest, AwsResponse, AwsServiceError};
+
+use crate::service::SageMakerService;
+
+pub(crate) mod validate;
+
+use validate::{header, validation_error};
+
+/// Largest `InvokeEndpoint` / `InvokeEndpointWithResponseStream` payload the
+/// model allows (`BodyBlob`).
+const MAX_BODY_BYTES: usize = 6_291_456;
+
+/// The operations of the SageMaker Runtime API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeOp {
+    /// `InvokeEndpoint`.
+    Sync,
+    /// `InvokeEndpointAsync`.
+    Async,
+    /// `InvokeEndpointWithResponseStream`.
+    ResponseStream,
+}
+
+impl RuntimeOp {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Sync => "InvokeEndpoint",
+            Self::Async => "InvokeEndpointAsync",
+            Self::ResponseStream => "InvokeEndpointWithResponseStream",
+        }
+    }
+}
+
+/// The operation and endpoint name a request addresses: `POST
+/// /endpoints/{EndpointName}/{invocations | async-invocations |
+/// invocations-response-stream}`. `segments` are the percent-decoded path
+/// segments.
+pub(crate) fn resolve(method: &Method, segments: &[String]) -> Option<(RuntimeOp, String)> {
+    if *method != Method::POST {
+        return None;
+    }
+    let [endpoints, name, tail] = segments else {
+        return None;
+    };
+    if endpoints != "endpoints" {
+        return None;
+    }
+    let op = match tail.as_str() {
+        "invocations" => RuntimeOp::Sync,
+        "async-invocations" => RuntimeOp::Async,
+        "invocations-response-stream" => RuntimeOp::ResponseStream,
+        _ => return None,
+    };
+    Some((op, name.clone()))
+}
+
+/// `ValidationError` for an endpoint that does not exist in the caller's
+/// account, in the service's wording.
+fn endpoint_not_found(name: &str, account: &str) -> AwsServiceError {
+    validation_error(format!("Endpoint {name} of account {account} not found."))
+}
+
+impl SageMakerService {
+    /// Handle a SageMaker Runtime request (one routed without an
+    /// `X-Amz-Target`).
+    pub(crate) async fn handle_runtime(
+        &self,
+        req: AwsRequest,
+    ) -> Result<AwsResponse, AwsServiceError> {
+        let Some((op, endpoint)) = resolve(&req.method, &req.path_segments) else {
+            return Err(AwsServiceError::action_not_implemented(
+                "sagemaker",
+                &format!("{} {}", req.method, req.raw_path),
+            ));
+        };
+        tracing::debug!(op = op.name(), %endpoint, "sagemaker runtime request");
+        validate::endpoint_name(&endpoint)?;
+        validate_request(op, &req)?;
+        self.require_endpoint(&req.account_id, &endpoint)?;
+        // No endpoint runs an inference container yet.
+        Err(AwsServiceError::aws_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            format!("Endpoint {endpoint} has no running inference containers."),
+        ))
+    }
+
+    /// The stored endpoint record, or the not-found `ValidationError`.
+    fn require_endpoint(&self, account: &str, name: &str) -> Result<(), AwsServiceError> {
+        let g = self.state.read();
+        let found = g
+            .get(account)
+            .and_then(|d| d.resolve_key("Endpoint", name))
+            .is_some();
+        if found {
+            Ok(())
+        } else {
+            Err(endpoint_not_found(name, account))
+        }
+    }
+}
+
+/// A header validator: the value of one `@httpHeader` input member.
+type HeaderCheck = fn(&str) -> Result<(), AwsServiceError>;
+
+/// The `(header, validator)` pairs `op` takes, from the model's input shapes.
+/// Header names are lower-case, as `HeaderMap` keys them.
+fn header_checks(op: RuntimeOp) -> Vec<(&'static str, HeaderCheck)> {
+    let mut checks: Vec<(&'static str, HeaderCheck)> = vec![
+        (
+            "x-amzn-sagemaker-custom-attributes",
+            validate::custom_attributes,
+        ),
+        ("x-amzn-sagemaker-inference-id", validate::inference_id),
+    ];
+    match op {
+        RuntimeOp::Sync | RuntimeOp::ResponseStream => {
+            checks.extend([
+                ("content-type", validate::content_type as HeaderCheck),
+                ("x-amzn-sagemaker-target-variant", validate::target_variant),
+                (
+                    "x-amzn-sagemaker-target-container-hostname",
+                    validate::target_container_hostname,
+                ),
+                (
+                    "x-amzn-sagemaker-inference-component",
+                    validate::inference_component_name,
+                ),
+                ("x-amzn-sagemaker-session-id", validate::session_id),
+                (
+                    "x-amzn-sagemaker-prefix-aware-id",
+                    validate::prefix_aware_id,
+                ),
+            ]);
+            if op == RuntimeOp::Sync {
+                checks.extend([
+                    ("accept", validate::accept as HeaderCheck),
+                    ("x-amzn-sagemaker-target-model", validate::target_model),
+                    (
+                        "x-amzn-sagemaker-enable-explanations",
+                        validate::enable_explanations,
+                    ),
+                ]);
+            } else {
+                // The stream operation's `Accept` member is bound to a
+                // SageMaker-specific header.
+                checks.push(("x-amzn-sagemaker-accept", validate::accept));
+            }
+        }
+        RuntimeOp::Async => {}
+    }
+    checks
+}
+
+/// Validate the headers and payload of `op` against the model's constraints.
+fn validate_request(op: RuntimeOp, req: &AwsRequest) -> Result<(), AwsServiceError> {
+    for (name, check) in header_checks(op) {
+        if let Some(value) = header(&req.headers, name, name)? {
+            check(value)?;
+        }
+    }
+    if op != RuntimeOp::Async && req.body.len() > MAX_BODY_BYTES {
+        return Err(validation_error(format!(
+            "1 validation error detected: Value at 'body' failed to satisfy constraint: \
+             Member must have length less than or equal to {MAX_BODY_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segs(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn resolves_the_three_operations_by_path() {
+        for (tail, op) in [
+            ("invocations", RuntimeOp::Sync),
+            ("async-invocations", RuntimeOp::Async),
+            ("invocations-response-stream", RuntimeOp::ResponseStream),
+        ] {
+            assert_eq!(
+                resolve(&Method::POST, &segs(&["endpoints", "ep-1", tail])),
+                Some((op, "ep-1".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_other_methods_and_paths() {
+        let path = segs(&["endpoints", "ep-1", "invocations"]);
+        assert_eq!(resolve(&Method::GET, &path), None);
+        assert_eq!(resolve(&Method::PUT, &path), None);
+        for bad in [
+            segs(&["endpoints", "ep-1"]),
+            segs(&["endpoints", "ep-1", "invocation"]),
+            segs(&["endpoint", "ep-1", "invocations"]),
+            segs(&["endpoints", "ep-1", "invocations", "extra"]),
+            segs(&[]),
+        ] {
+            assert_eq!(resolve(&Method::POST, &bad), None, "{bad:?}");
+        }
+    }
+
+    fn service() -> SageMakerService {
+        use fakecloud_core::multi_account::MultiAccountState;
+        let state = std::sync::Arc::new(parking_lot::RwLock::new(MultiAccountState::new(
+            "000000000000",
+            "us-east-1",
+            "",
+        )));
+        SageMakerService::new(state)
+    }
+
+    fn runtime_request(path: &[&str], headers: &[(&str, &str)], body: &'static [u8]) -> AwsRequest {
+        let mut map = http::HeaderMap::new();
+        for (k, v) in headers {
+            map.insert(
+                http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        AwsRequest {
+            service: "sagemaker".into(),
+            action: String::new(),
+            region: "us-east-1".into(),
+            account_id: "000000000000".into(),
+            request_id: "req".into(),
+            headers: map,
+            query_params: std::collections::HashMap::new(),
+            body: bytes::Bytes::from_static(body),
+            body_stream: parking_lot::Mutex::new(None),
+            path_segments: segs(path),
+            raw_path: format!("/{}", path.join("/")),
+            raw_query: String::new(),
+            method: Method::POST,
+            is_query_protocol: false,
+            access_key_id: None,
+            principal: None,
+        }
+    }
+
+    fn call(svc: &SageMakerService, req: AwsRequest) -> AwsServiceError {
+        use fakecloud_core::service::AwsService;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        match rt.block_on(svc.handle(req)) {
+            Ok(r) => panic!("expected an error, got {}", r.status),
+            Err(e) => e,
+        }
+    }
+
+    fn assert_error(err: &AwsServiceError, want_status: StatusCode, want_code: &str) -> String {
+        match err {
+            AwsServiceError::AwsError {
+                status,
+                code,
+                message,
+                ..
+            } => {
+                assert_eq!(
+                    (*status, code.as_str()),
+                    (want_status, want_code),
+                    "{message}"
+                );
+                message.clone()
+            }
+            other => panic!("expected an AWS error, got {other:?}"),
+        }
+    }
+
+    fn add_endpoint(svc: &SageMakerService, name: &str) {
+        let mut g = svc.state.write();
+        g.get_or_create("000000000000").put_resource(
+            "Endpoint",
+            name,
+            serde_json::json!({"EndpointName": name}),
+        );
+    }
+
+    #[test]
+    fn an_unknown_endpoint_is_a_validation_error_naming_it() {
+        let svc = service();
+        let err = call(
+            &svc,
+            runtime_request(&["endpoints", "missing", "invocations"], &[], b"{}"),
+        );
+        let msg = assert_error(&err, StatusCode::BAD_REQUEST, "ValidationError");
+        assert_eq!(msg, "Endpoint missing of account 000000000000 not found.");
+    }
+
+    #[test]
+    fn every_operation_reports_an_unknown_endpoint() {
+        let svc = service();
+        for tail in [
+            "invocations",
+            "async-invocations",
+            "invocations-response-stream",
+        ] {
+            let err = call(
+                &svc,
+                runtime_request(&["endpoints", "ghost", tail], &[], b""),
+            );
+            assert_error(&err, StatusCode::BAD_REQUEST, "ValidationError");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_in_another_account_is_not_found() {
+        let svc = service();
+        let mut g = svc.state.write();
+        g.get_or_create("111111111111").put_resource(
+            "Endpoint",
+            "theirs",
+            serde_json::json!({"EndpointName": "theirs"}),
+        );
+        drop(g);
+        let err = call(
+            &svc,
+            runtime_request(&["endpoints", "theirs", "invocations"], &[], b""),
+        );
+        assert_error(&err, StatusCode::BAD_REQUEST, "ValidationError");
+    }
+
+    #[test]
+    fn an_endpoint_with_no_containers_is_service_unavailable() {
+        let svc = service();
+        add_endpoint(&svc, "ep-1");
+        let err = call(
+            &svc,
+            runtime_request(&["endpoints", "ep-1", "invocations"], &[], b"{}"),
+        );
+        assert_error(&err, StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
+    }
+
+    #[test]
+    fn a_malformed_endpoint_name_fails_before_the_lookup() {
+        let svc = service();
+        let err = call(
+            &svc,
+            runtime_request(&["endpoints", "bad_name", "invocations"], &[], b""),
+        );
+        let msg = assert_error(&err, StatusCode::BAD_REQUEST, "ValidationError");
+        assert!(msg.contains("'endpointName'"), "{msg}");
+    }
+
+    #[test]
+    fn malformed_headers_are_rejected_per_operation() {
+        let svc = service();
+        add_endpoint(&svc, "ep-1");
+        for (tail, header, value) in [
+            (
+                "invocations",
+                "x-amzn-sagemaker-target-variant",
+                "bad_variant",
+            ),
+            ("invocations", "x-amzn-sagemaker-session-id", "bad id"),
+            (
+                "invocations",
+                "x-amzn-sagemaker-inference-id",
+                " blank-lead",
+            ),
+            (
+                "invocations-response-stream",
+                "x-amzn-sagemaker-inference-component",
+                "-x",
+            ),
+        ] {
+            let err = call(
+                &svc,
+                runtime_request(&["endpoints", "ep-1", tail], &[(header, value)], b""),
+            );
+            assert_error(&err, StatusCode::BAD_REQUEST, "ValidationError");
+        }
+    }
+
+    #[test]
+    fn a_header_valid_for_one_operation_is_not_checked_on_another() {
+        // `TargetVariant` is not a member of `InvokeEndpointAsync`'s input.
+        let svc = service();
+        add_endpoint(&svc, "ep-1");
+        let err = call(
+            &svc,
+            runtime_request(
+                &["endpoints", "ep-1", "async-invocations"],
+                &[("x-amzn-sagemaker-target-variant", "bad_variant")],
+                b"",
+            ),
+        );
+        // It is not rejected as a validation error; it reaches the endpoint.
+        assert_error(&err, StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
+    }
+
+    #[test]
+    fn an_unrouted_runtime_path_is_not_implemented() {
+        let svc = service();
+        let err = call(&svc, runtime_request(&["endpoints", "ep-1"], &[], b""));
+        assert!(
+            matches!(err, AwsServiceError::ActionNotImplemented { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn the_control_plane_is_unaffected_by_runtime_routing() {
+        use fakecloud_core::service::AwsService;
+        let svc = service();
+        let mut req = runtime_request(&[], &[], b"{}");
+        req.action = "ListEndpoints".into();
+        req.raw_path = "/".into();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let resp = rt
+            .block_on(svc.handle(req))
+            .expect("ListEndpoints succeeds");
+        assert_eq!(resp.status, StatusCode::OK);
+    }
+
+    #[test]
+    fn operation_names_match_the_model() {
+        assert_eq!(RuntimeOp::Sync.name(), "InvokeEndpoint");
+        assert_eq!(RuntimeOp::Async.name(), "InvokeEndpointAsync");
+        assert_eq!(
+            RuntimeOp::ResponseStream.name(),
+            "InvokeEndpointWithResponseStream"
+        );
+    }
+}
