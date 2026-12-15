@@ -302,7 +302,7 @@ async fn a_model_that_is_not_a_tarball_fails_to_unpack() {
 }
 
 #[tokio::test]
-async fn teardown_removes_every_container_and_reaps_by_label() {
+async fn teardown_removes_the_tracked_containers_and_nothing_else() {
     let f = Fake::start().await;
     f.rt.converge(
         KEY,
@@ -311,22 +311,68 @@ async fn teardown_removes_every_container_and_reaps_by_label() {
     )
     .await
     .unwrap();
+    // A container that merely carries the endpoint's label (a newer
+    // endpoint of the same ARN, another process) is not ours to remove.
     f.flag("ps-out", "stray1\n");
     f.rt.teardown(KEY).await;
     assert!(f.rt.variants(KEY).is_none());
     let removed = f.calls("rm");
-    for id in ["cid1", "cid2", "stray1"] {
+    for id in ["cid1", "cid2"] {
         assert!(
             removed.iter().any(|l| l.ends_with(id)),
             "{id} in {removed:?}"
         );
     }
-    let ps = f.calls("ps");
     assert!(
-        ps.iter()
-            .any(|l| l.contains(&format!("label=fakecloud-sagemaker-endpoint={KEY}"))),
-        "{ps:?}"
+        !removed.iter().any(|l| l.ends_with("stray1")),
+        "{removed:?}"
     );
+}
+
+#[tokio::test]
+async fn teardown_leaves_an_endpoint_that_was_created_again() {
+    let f = Fake::start().await;
+    f.rt.converge(
+        KEY,
+        &spec(vec![variant("blue", "img", 1)]),
+        &Artifacts::default(),
+    )
+    .await
+    .unwrap();
+    f.rt.teardown_if(KEY, || false).await;
+    assert_eq!(f.rt.instance_count(KEY, "blue"), 1);
+    assert!(f.calls("rm").is_empty(), "{:?}", f.calls("rm"));
+    f.rt.teardown_if(KEY, || true).await;
+    assert!(f.rt.variants(KEY).is_none());
+}
+
+#[tokio::test]
+async fn a_detached_endpoints_removal_spares_its_successor() {
+    let f = Fake::start().await;
+    f.rt.converge(
+        KEY,
+        &spec(vec![variant("blue", "img", 1)]),
+        &Artifacts::default(),
+    )
+    .await
+    .unwrap();
+    // The endpoint is deleted, and one of the same name created before the
+    // old one's containers are removed.
+    let old = f.rt.detach(KEY);
+    assert_eq!(old, ["cid1"]);
+    f.rt.converge(
+        KEY,
+        &spec(vec![variant("blue", "img", 1)]),
+        &Artifacts::default(),
+    )
+    .await
+    .unwrap();
+    f.rt.remove_ids(&old).await;
+    let removed = f.calls("rm");
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert!(removed[0].ends_with("cid1"));
+    let alive = f.rt.variants(KEY).unwrap();
+    assert_eq!(alive[0].instances[0][0].id, "cid2");
 }
 
 #[tokio::test]

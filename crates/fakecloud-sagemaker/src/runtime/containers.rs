@@ -342,22 +342,46 @@ impl EndpointRuntime {
         Ok(())
     }
 
+    /// Stop tracking endpoint `key` and hand back the ids of its containers,
+    /// without touching the daemon. A deleted endpoint is detached when it is
+    /// deleted, so the containers of a same-named endpoint created right
+    /// after are never mistaken for the deleted one's.
+    pub fn detach(&self, key: &str) -> Vec<String> {
+        self.endpoints
+            .lock()
+            .remove(key)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|v| v.instances.iter().flatten().map(|c| c.id.clone()))
+            .collect()
+    }
+
+    /// Remove containers by id (those [`Self::detach`] returned).
+    pub async fn remove_ids(&self, ids: &[String]) {
+        for id in ids {
+            self.remove_container(id).await;
+        }
+    }
+
     /// Remove endpoint `key`'s containers.
     pub async fn teardown(&self, key: &str) {
+        self.teardown_if(key, || true).await;
+    }
+
+    /// Remove endpoint `key`'s containers if `still_gone` holds once the
+    /// endpoint's lock is taken: the endpoint may have been created again
+    /// while this waited, and its containers are not ours to remove. Only
+    /// containers this runtime tracks are removed, never everything carrying
+    /// the endpoint's label, which a newer endpoint of the same ARN (or a
+    /// concurrent bring-up of it) shares.
+    pub async fn teardown_if(&self, key: &str, still_gone: impl FnOnce() -> bool) {
         let lock = self.lock_for(key);
         let _held = lock.lock().await;
-        let tracked = self.endpoints.lock().remove(key).unwrap_or_default();
-        for v in &tracked {
-            for inst in &v.instances {
-                for c in inst {
-                    self.remove_container(&c.id).await;
-                }
-            }
+        if !still_gone() {
+            return;
         }
-        // Whatever else still carries the endpoint's label (a failed pass's
-        // leftover, a previous process's container).
-        self.reap_matching(&[format!("label=fakecloud-sagemaker-endpoint={key}")])
-            .await;
+        let ids = self.detach(key);
+        self.remove_ids(&ids).await;
     }
 
     /// Remove every container this process started (graceful shutdown). A

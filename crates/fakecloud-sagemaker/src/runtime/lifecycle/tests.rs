@@ -315,6 +315,37 @@ async fn deleting_an_endpoint_removes_its_containers() {
 }
 
 #[tokio::test]
+async fn recreating_a_deleted_endpoint_keeps_the_new_containers() {
+    let fake = Fake::start().await;
+    let svc = service_on(&fake, shared_state());
+    model(&svc, "m", "img").await;
+    config(&svc, "cfg", "m", 1).await;
+    let create = json!({"EndpointName": "ep", "EndpointConfigName": "cfg"});
+    ok(&svc, "CreateEndpoint", create.clone()).await;
+    settled(&svc, "ep").await;
+    assert_eq!(fake.rt.instance_count(ARN, "AllTraffic"), 1);
+
+    // Delete and recreate under the same name (so the same ARN) at once.
+    ok(&svc, "DeleteEndpoint", json!({"EndpointName": "ep"})).await;
+    ok(&svc, "CreateEndpoint", create).await;
+    settled(&svc, "ep").await;
+    for _ in 0..100 {
+        if !fake.calls("rm").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The deleted endpoint's container went; the new one still runs.
+    let removed = fake.calls("rm");
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert!(removed[0].ends_with("cid1"), "{removed:?}");
+    let alive = fake.rt.variants(ARN).expect("the new endpoint runs");
+    assert_eq!(alive[0].instances[0][0].id, "cid2");
+}
+
+#[tokio::test]
 async fn deleting_during_bring_up_leaves_no_containers() {
     let fake = Fake::start().await;
     fake.flag("slow-create", "");

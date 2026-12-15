@@ -177,7 +177,7 @@ impl Lifecycle {
             };
             let Some(spec) = spec else {
                 self.finish(&key);
-                self.runtime.teardown(&key).await;
+                self.teardown_if_gone(&state, &key, &account, &name).await;
                 return;
             };
             let outcome = match &spec {
@@ -214,15 +214,29 @@ impl Lifecycle {
                 persist().await;
             }
             // A delete that raced the settle leaves containers behind.
-            let gone = state
-                .read()
-                .get(&account)
-                .is_none_or(|d| d.resolve_key("Endpoint", &name).is_none());
-            if gone {
-                self.runtime.teardown(&key).await;
-            }
+            self.teardown_if_gone(&state, &key, &account, &name).await;
             return;
         }
+    }
+
+    /// Remove `key`'s containers if endpoint `name` does not exist (checked
+    /// again once the endpoint's lock is held, so one created in the
+    /// meantime keeps its containers).
+    async fn teardown_if_gone(
+        &self,
+        state: &SharedSageMakerState,
+        key: &str,
+        account: &str,
+        name: &str,
+    ) {
+        self.runtime
+            .teardown_if(key, || {
+                state
+                    .read()
+                    .get(account)
+                    .is_none_or(|d| d.resolve_key("Endpoint", name).is_none())
+            })
+            .await;
     }
 
     fn finish(&self, key: &str) {
@@ -277,8 +291,12 @@ impl Lifecycle {
 
     /// Tear down `name`'s containers (a deleted endpoint).
     pub fn teardown(&self, key: String) {
+        // Detach now, while the endpoint is known to be the deleted one: a
+        // same-named endpoint created before the removal runs must keep its
+        // own containers.
+        let ids = self.runtime.detach(&key);
         let runtime = self.runtime.clone();
-        tokio::spawn(async move { runtime.teardown(&key).await });
+        tokio::spawn(async move { runtime.remove_ids(&ids).await });
     }
 }
 
