@@ -135,8 +135,8 @@ ECS), an endpoint runs real inference containers:
 - An update starts new containers beside the old ones and swaps once all are
   ready, so a failed update leaves the old containers serving: the endpoint
   goes back to `InService` on its previous configuration with a
-  `FailureReason`. A failed create leaves the endpoint `Failed` with a
-  `FailureReason`.
+  `FailureReason` (an endpoint that was already `Failed` stays `Failed`).
+  A failed create leaves the endpoint `Failed` with a `FailureReason`.
 - `DeleteEndpoint`, a server reset and shutdown remove the containers. After a
   restart, persisted endpoints are brought back up (shown as `Updating` until
   they answer).
