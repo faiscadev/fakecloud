@@ -376,6 +376,26 @@ async fn a_detached_endpoints_removal_spares_its_successor() {
 }
 
 #[tokio::test]
+async fn detach_where_takes_only_the_picked_endpoints() {
+    let f = Fake::start().await;
+    let other = "arn:aws:sagemaker:us-east-1:111111111111:endpoint/other";
+    for key in [KEY, other] {
+        f.rt.converge(
+            key,
+            &spec(vec![variant("blue", "img", 1)]),
+            &Artifacts::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let ids = f.rt.detach_where(|k| k == other);
+    assert_eq!(ids.len(), 1);
+    assert!(f.rt.variants(other).is_none());
+    assert!(f.rt.variants(KEY).is_some());
+    assert!(f.calls("rm").is_empty());
+}
+
+#[tokio::test]
 async fn stop_all_removes_containers_and_refuses_new_bring_ups() {
     let f = Fake::start().await;
     f.rt.converge(

@@ -356,6 +356,20 @@ impl EndpointRuntime {
             .collect()
     }
 
+    /// [`Self::detach`] every tracked endpoint whose key satisfies `pick`,
+    /// returning all their containers' ids. A reset takes its snapshot with
+    /// this at the moment it clears the state, so endpoints created after it
+    /// are not part of it.
+    pub fn detach_where(&self, pick: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut endpoints = self.endpoints.lock();
+        let keys: Vec<String> = endpoints.keys().filter(|k| pick(k)).cloned().collect();
+        keys.iter()
+            .filter_map(|k| endpoints.remove(k))
+            .flatten()
+            .flat_map(|v| v.instances.into_iter().flatten().map(|c| c.id))
+            .collect()
+    }
+
     /// Remove containers by id (those [`Self::detach`] returned).
     pub async fn remove_ids(&self, ids: &[String]) {
         for id in ids {

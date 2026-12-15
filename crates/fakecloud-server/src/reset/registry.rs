@@ -442,24 +442,18 @@ fn sagemaker_reset(
         move |teardown| {
             all.write().reset();
             if let Some(rt) = all_rt.clone() {
-                teardown.push(async move {
-                    for key in rt.tracked_endpoints() {
-                        rt.teardown(&key).await;
-                    }
-                });
+                // Detach what runs now, here, as the state is cleared: the
+                // deferred removal then touches exactly these containers and
+                // not those of an endpoint created again before it runs.
+                let ids = rt.detach_where(|_| true);
+                teardown.push(async move { rt.remove_ids(&ids).await });
             }
         },
         move |account_id, teardown| {
             state.write().reset_account(account_id);
             if let Some(rt) = runtime.clone() {
-                let account = account_id.to_string();
-                teardown.push(async move {
-                    for key in rt.tracked_endpoints() {
-                        if key.split(':').nth(4) == Some(account.as_str()) {
-                            rt.teardown(&key).await;
-                        }
-                    }
-                });
+                let ids = rt.detach_where(|key| key.split(':').nth(4) == Some(account_id));
+                teardown.push(async move { rt.remove_ids(&ids).await });
             }
         },
     )
