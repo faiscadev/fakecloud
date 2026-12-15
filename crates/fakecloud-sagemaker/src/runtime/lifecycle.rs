@@ -7,9 +7,13 @@
 //!
 //! * success: `InService`, no `FailureReason`;
 //! * a failed create: `Failed` with the `FailureReason`;
-//! * a failed update: AWS rolls back, so the endpoint returns to `InService`
-//!   on its previous configuration (still served by the previous containers,
-//!   which a failed pass leaves alone) with the `FailureReason` set.
+//! * a failed update of an `InService` endpoint: AWS rolls back, so the
+//!   endpoint returns to `InService` on its previous configuration (still
+//!   served by the previous containers, which a failed pass leaves alone) with
+//!   the `FailureReason` set;
+//! * a failed update of an endpoint that was already `Failed`: nothing is
+//!   serving, so there is nothing to return to and it stays `Failed` on its
+//!   previous configuration with the new `FailureReason`.
 //!
 //! One task runs per endpoint. A change that arrives while it runs marks the
 //! endpoint dirty and the task converges again before settling, so the status
