@@ -128,6 +128,8 @@ pub struct EndpointRuntime {
     /// an earlier one converged a deleted endpoint.
     generations: Arc<Mutex<HashMap<String, u64>>>,
     resets: Arc<std::sync::atomic::AtomicU64>,
+    /// Resets of a single account, by account id.
+    account_resets: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl EndpointRuntime {
@@ -166,6 +168,7 @@ impl EndpointRuntime {
             closed: Arc::new(AtomicBool::new(false)),
             generations: Arc::new(Mutex::new(HashMap::new())),
             resets: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            account_resets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -353,10 +356,30 @@ impl EndpointRuntime {
     /// endpoint is deleted ([`Self::retire`]) or the state is reset
     /// ([`Self::retire_all`]).
     pub fn incarnation(&self, key: &str) -> (u64, u64) {
+        let account_resets = Self::account_of(key)
+            .and_then(|a| self.account_resets.lock().get(a).copied())
+            .unwrap_or(0);
         (
             self.generations.lock().get(key).copied().unwrap_or(0),
-            self.resets.load(Ordering::SeqCst),
+            self.resets.load(Ordering::SeqCst) + account_resets,
         )
+    }
+
+    /// The account of an endpoint key
+    /// (`arn:aws:sagemaker:<region>:<account>:endpoint/<name>`).
+    fn account_of(key: &str) -> Option<&str> {
+        key.split(':').nth(4)
+    }
+
+    /// Mark every endpoint of `account_id` deleted (an account reset),
+    /// whether or not its containers are tracked yet. Other accounts'
+    /// endpoints are untouched.
+    pub fn retire_account(&self, account_id: &str) {
+        *self
+            .account_resets
+            .lock()
+            .entry(account_id.to_string())
+            .or_default() += 1;
     }
 
     /// Mark endpoint `key` deleted: whatever a convergence pass in flight is

@@ -453,7 +453,7 @@ fn sagemaker_reset(
         move |account_id, teardown| {
             state.write().reset_account(account_id);
             if let Some(rt) = runtime.clone() {
-                rt.retire_all();
+                rt.retire_account(account_id);
                 let ids = rt.detach_where(|key| key.split(':').nth(4) == Some(account_id));
                 teardown.push(async move { rt.remove_ids(&ids).await });
             }

@@ -396,6 +396,18 @@ async fn detach_where_takes_only_the_picked_endpoints() {
 }
 
 #[tokio::test]
+async fn an_account_reset_retires_only_that_accounts_endpoints() {
+    let f = Fake::start().await;
+    let other = "arn:aws:sagemaker:us-east-1:222222222222:endpoint/other";
+    let (mine, theirs) = (f.rt.incarnation(KEY), f.rt.incarnation(other));
+    f.rt.retire_account("222222222222");
+    assert_eq!(f.rt.incarnation(KEY), mine);
+    assert_ne!(f.rt.incarnation(other), theirs);
+    f.rt.retire_all();
+    assert_ne!(f.rt.incarnation(KEY), mine);
+}
+
+#[tokio::test]
 async fn stop_all_removes_containers_and_refuses_new_bring_ups() {
     let f = Fake::start().await;
     f.rt.converge(
