@@ -238,6 +238,11 @@ impl TestServer {
                 // starving the shard; the data plane is proven separately by
                 // the opensearch_domains E2E.
                 ("FAKECLOUD_OPENSEARCH_DISABLE_BACKEND", "1"),
+                // SageMaker endpoints: real inference containers would hold
+                // every acceptance-test endpoint in `Creating` until healthy,
+                // racing the provider's waiters; the data plane is proven
+                // separately by the sagemaker_runtime E2E.
+                ("FAKECLOUD_SAGEMAKER_DISABLE_BACKEND", "1"),
                 // Amazon Managed Service for Apache Flink: a real Flink-job
                 // container would race the provider's status/attribute
                 // assertions with async job settling; the data plane is proven

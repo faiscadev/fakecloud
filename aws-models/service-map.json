@@ -395,6 +395,10 @@
     "repo_dir": "sagemaker",
     "service_name": "sagemaker"
   },
+  "sagemaker-runtime": {
+    "repo_dir": "sagemaker-runtime",
+    "service_name": "sagemaker-runtime"
+  },
   "managedblockchain": {
     "repo_dir": "managedblockchain",
     "service_name": "managedblockchain"

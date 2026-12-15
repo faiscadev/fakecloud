@@ -1212,6 +1212,23 @@ async fn main() {
         degraded_runtimes
             .push("OpenSearch (control-plane-only domains, no search cluster data plane)");
     }
+    // SageMaker endpoint inference containers (Docker/Podman). Constructed
+    // here so the degraded-runtimes banner reports it; attached to the
+    // SageMakerService further down where the service is built.
+    let sagemaker_runtime =
+        fakecloud_sagemaker::EndpointRuntime::new(bound_addr.port()).map(Arc::new);
+    if let Some(ref rt) = sagemaker_runtime {
+        tracing::info!(
+            cli = rt.cli_name(),
+            "SageMaker endpoint containers enabled via container runtime"
+        );
+    } else {
+        degraded_runtimes.push(if fakecloud_sagemaker::backend_disabled() {
+            "SageMaker (control-plane-only endpoints, no inference containers)"
+        } else {
+            "SageMaker (CreateEndpoint fails, no inference containers)"
+        });
+    }
     // Amazon MSK (Kafka) backing-broker runtime (Docker/Podman). Constructed
     // here so the degraded-runtimes banner reports it; attached to the
     // KafkaService further down where the service is built.
@@ -7387,6 +7404,28 @@ async fn main() {
     if let Some(store) = sagemaker_snapshot_store {
         sagemaker_service = sagemaker_service.with_snapshot_store(store);
     }
+    if sagemaker_runtime.is_none() && fakecloud_sagemaker::backend_disabled() {
+        sagemaker_service = sagemaker_service.control_plane_only();
+    }
+    if let Some(rt) = &sagemaker_runtime {
+        // Endpoint containers read their model artifacts from fakecloud's own
+        // S3, through the durable store so they survive a restart.
+        let sagemaker_s3 = Arc::new(fakecloud_s3::delivery::S3DeliveryImpl::new(
+            s3_state.clone(),
+        ));
+        sagemaker_s3.set_s3_store(s3_store.clone());
+        // Asynchronous inference notifies its success and error topics.
+        let sagemaker_bus = Arc::new(
+            DeliveryBus::new()
+                .with_s3(sagemaker_s3)
+                .with_sns(sns_delivery.clone()),
+        );
+        sagemaker_service =
+            sagemaker_service.with_endpoint_runtime(rt.clone(), Some(sagemaker_bus));
+        // No container survives a restart: bring back the endpoints that were
+        // in service.
+        sagemaker_service.recover_persisted_endpoints();
+    }
     if let Some(h) = sagemaker_service.snapshot_hook() {
         cfn_snapshot_hooks.insert("sagemaker", h);
     }
@@ -7658,6 +7697,7 @@ async fn main() {
                 resource_groups_tagging: resource_groups_tagging_state.clone(),
                 s3tables: s3tables_state.clone(),
                 sagemaker: sagemaker_state.clone(),
+                sagemaker_runtime: sagemaker_runtime.clone(),
                 serverlessrepo: serverlessrepo_state.clone(),
                 servicediscovery: servicediscovery_state.clone(),
                 shield: shield_state.clone(),
@@ -13272,6 +13312,9 @@ async fn main() {
         rt.stop_all().await;
     }
     if let Some(rt) = opensearch_runtime {
+        rt.stop_all().await;
+    }
+    if let Some(rt) = sagemaker_runtime {
         rt.stop_all().await;
     }
     if let Some(rt) = ec2_runtime {

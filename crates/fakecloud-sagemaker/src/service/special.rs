@@ -21,6 +21,7 @@ use serde_json::{Map, Value};
 use fakecloud_core::service::{AwsResponse, AwsServiceError};
 
 use crate::generated::OpMeta;
+use crate::runtime::lifecycle::{self, Rollback};
 
 use super::{engine, now_epoch, ok_json, Ctx, SageMakerService};
 
@@ -135,6 +136,7 @@ pub(super) fn dispatch(
         "StopTrainingSession" => Ok(Some(super::training_sessions::stop(svc, ctx, body)?)),
         "DeleteTrainingSession" => Ok(Some(super::training_sessions::delete(svc, ctx, body)?)),
         "CreateEndpoint" | "UpdateEndpoint" => Ok(Some(deploy_endpoint(svc, ctx, meta, body)?)),
+        "DeleteEndpoint" => Ok(Some(delete_endpoint(svc, ctx, meta, body))),
         op if is_lifecycle_transition(op) => Ok(Some(lifecycle_transition(svc, ctx, meta, body)?)),
         _ => Ok(None),
     }
@@ -1425,21 +1427,33 @@ fn deployed_variant(variant: &Map<String, Value>, retained: Option<&Map<String, 
 /// which the endpoint reports the variants of the endpoint configuration it
 /// now runs (`DescribeEndpoint.ProductionVariants`), derived from that
 /// configuration's `ProductionVariants`.
+/// Why an endpoint cannot run without a container engine.
+const NO_RUNTIME: &str = "No container runtime is available: fakecloud needs Docker or Podman to run SageMaker endpoint containers (set FAKECLOUD_SAGEMAKER_DISABLE_BACKEND=1 to keep endpoints control-plane only).";
+
 fn deploy_endpoint(
     svc: &SageMakerService,
     ctx: &Ctx,
     meta: &OpMeta,
     body: &Map<String, Value>,
 ) -> Result<(AwsResponse, bool), AwsServiceError> {
+    let endpoint_name = str_member(body, "EndpointName");
     let mut g = svc.state.write();
     let data = g.get_or_create(&ctx.account);
-    let previous = data
-        .resolve_key("Endpoint", &str_member(body, "EndpointName"))
+    let before = data
+        .resolve_key("Endpoint", &endpoint_name)
         .and_then(|k| data.get_resource("Endpoint", &k))
+        .cloned();
+    let previous = before
+        .as_ref()
         .and_then(|r| r.get("ProductionVariants"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // What a failed update restores: the configuration the endpoint runs now.
+    let rollback = before
+        .as_ref()
+        .filter(|_| meta.op == "UpdateEndpoint")
+        .map(Rollback::of);
     let resp = if meta.op == "CreateEndpoint" {
         engine::create(data, ctx, meta, body)?
     } else {
@@ -1457,8 +1471,8 @@ fn deploy_endpoint(
             .get("RetainAllVariantProperties")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    if let Some(variants) = variants {
-        let summaries: Vec<Value> = variants
+    let summaries: Option<Vec<Value>> = variants.map(|variants| {
+        variants
             .iter()
             .filter_map(Value::as_object)
             .map(|v| {
@@ -1469,16 +1483,62 @@ fn deploy_endpoint(
                     .find(|p| retain && p.get("VariantName") == name);
                 deployed_variant(v, kept)
             })
-            .collect();
-        let key = data.resolve_key("Endpoint", &str_member(body, "EndpointName"));
-        if let Some(obj) = key
-            .and_then(|k| data.get_resource_mut("Endpoint", &k))
-            .and_then(Value::as_object_mut)
-        {
+            .collect()
+    });
+    let key = data.resolve_key("Endpoint", &endpoint_name);
+    if let Some(obj) = key
+        .and_then(|k| data.get_resource_mut("Endpoint", &k))
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(summaries) = summaries {
             obj.insert("ProductionVariants".to_string(), Value::Array(summaries));
         }
+        if svc.lifecycle().is_some() {
+            // The endpoint settles when its containers answer.
+            let status = if meta.op == "CreateEndpoint" {
+                "Creating"
+            } else {
+                "Updating"
+            };
+            lifecycle::set_status(obj, status, None);
+        } else if svc.control_plane_only {
+            // Explicitly control-plane only: nothing will ever run, so the
+            // endpoint is in service as soon as it is configured.
+            lifecycle::set_status(obj, "InService", None);
+        } else {
+            // No container runtime and no opt-out: the endpoint cannot run.
+            // A create fails; an update fails and keeps the old configuration.
+            match &rollback {
+                Some(prev) => {
+                    lifecycle::restore_record(obj, prev);
+                    lifecycle::set_status(obj, prev.status(), Some(NO_RUNTIME));
+                }
+                None => lifecycle::set_status(obj, "Failed", Some(NO_RUNTIME)),
+            }
+        }
     }
+    drop(g);
+    svc.start_convergence(ctx, &endpoint_name, rollback);
     Ok((resp, true))
+}
+
+/// `DeleteEndpoint`: the generic idempotent delete, then the endpoint's
+/// containers are removed in the background.
+fn delete_endpoint(
+    svc: &SageMakerService,
+    ctx: &Ctx,
+    meta: &OpMeta,
+    body: &Map<String, Value>,
+) -> (AwsResponse, bool) {
+    let name = str_member(body, "EndpointName");
+    let key = lifecycle::endpoint_key(&svc.state, &ctx.account, &ctx.region, &name);
+    let resp = {
+        let mut g = svc.state.write();
+        let data = g.get_or_create(&ctx.account);
+        engine::delete(data, ctx, meta, body)
+    };
+    svc.teardown_endpoint(key);
+    (resp, true)
 }
 
 /// `UpdateEndpointWeightsAndCapacities` — merge each requested
@@ -1497,7 +1557,17 @@ fn update_endpoint_weights(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    update_via_parent(
+    let endpoint_name = str_member(body, "EndpointName");
+    let rollback = {
+        let g = svc.state.read();
+        g.get(&ctx.account)
+            .and_then(|d| {
+                d.resolve_key("Endpoint", &endpoint_name)
+                    .and_then(|k| d.get_resource("Endpoint", &k))
+            })
+            .map(Rollback::of)
+    };
+    let result = update_via_parent(
         svc,
         ctx,
         meta,
@@ -1548,7 +1618,24 @@ fn update_endpoint_weights(
             }
             obj.insert("ProductionVariants".to_string(), Value::Array(variants));
         },
-    )
+    );
+    if result.is_ok() && svc.lifecycle().is_some() {
+        {
+            let mut g = svc.state.write();
+            if let Some(obj) = g
+                .get_mut(&ctx.account)
+                .and_then(|d| {
+                    d.resolve_key("Endpoint", &endpoint_name)
+                        .and_then(|k| d.get_resource_mut("Endpoint", &k))
+                })
+                .and_then(Value::as_object_mut)
+            {
+                lifecycle::set_status(obj, "Updating", None);
+            }
+        }
+        svc.start_convergence(ctx, &endpoint_name, rollback);
+    }
+    result
 }
 
 /// `UpdateClusterSoftware` — a control-plane software update on the parent

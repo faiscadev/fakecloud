@@ -1,6 +1,6 @@
 [package]
 name = "fakecloud-sagemaker"
-description = "Amazon SageMaker control plane implementation for FakeCloud"
+description = "Amazon SageMaker control plane and SageMaker Runtime implementation for FakeCloud"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,16 +12,25 @@ fakecloud-aws = { workspace = true }
 fakecloud-core = { workspace = true }
 fakecloud-persistence = { workspace = true }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 chrono = { workspace = true }
+flate2 = { workspace = true }
 http = { workspace = true }
 parking_lot = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tar = "0.4"
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
+bytes = { workspace = true }
+crc32fast = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 bytes = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

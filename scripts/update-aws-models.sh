@@ -29,6 +29,7 @@ SERVICES=(
     "iot:iot"
     "iotwireless:iot-wireless"
     "sagemaker:sagemaker"
+    "sagemaker-runtime:sagemaker-runtime"
     "managedblockchain:managedblockchain"
     "config:config-service"
     "identitystore:identitystore"

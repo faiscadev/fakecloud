@@ -2091,6 +2091,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-sagemakerruntime"
+version = "1.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69742a1bffeb64fbc0ed5fc28c065235cd4cae2616d9c4dc9297e5e366b37e58"
+dependencies = [
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-eventstream",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http 0.2.12",
+ "http 1.4.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-scheduler"
 version = "1.97.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5446,6 +5471,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sdk-s3control",
  "aws-sdk-sagemaker",
+ "aws-sdk-sagemakerruntime",
  "aws-sdk-scheduler",
  "aws-sdk-secretsmanager",
  "aws-sdk-serverlessapplicationrepository",
@@ -6660,19 +6686,26 @@ name = "fakecloud-sagemaker"
 version = "0.52.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "crc32fast",
  "fakecloud-aws",
  "fakecloud-core",
  "fakecloud-persistence",
+ "flate2",
  "http 1.4.0",
  "parking_lot",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

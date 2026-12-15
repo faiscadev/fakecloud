@@ -1,14 +1,31 @@
-//! Amazon SageMaker (`sagemaker`) awsJson1.1 control-plane service for fakecloud.
+//! Amazon SageMaker (`sagemaker`) for fakecloud: the awsJson1.1 control plane
+//! and, in [`runtime`], the SageMaker Runtime data plane served by real
+//! inference containers.
 //!
 //! The full ~404-operation Amazon SageMaker Smithy model (SDK id `SageMaker`,
-//! SigV4 signing name `sagemaker`, awsJson1.1 protocol). Every request is a
-//! `POST /` whose operation is selected by the `X-Amz-Target: SageMaker.<Op>`
-//! header, with all inputs carried in the JSON body (no HTTP path / label /
-//! query bindings). The operation table, per-operation input constraints,
+//! SigV4 signing name `sagemaker`, awsJson1.1 protocol). Every control-plane
+//! request is a `POST /` whose operation is selected by the
+//! `X-Amz-Target: SageMaker.<Op>` header, with all inputs carried in the JSON
+//! body (no HTTP path / label / query bindings); the runtime API below is
+//! restJson1 and routed by path instead. The operation table, per-operation input constraints,
 //! output member shapes, list element shapes, resource families and identifier
 //! members are generated from the Smithy model (see `src/generated.rs`,
 //! produced by `scripts/generate-sagemaker-tables.py`), so the control plane
 //! tracks the model exactly.
+//!
+//! **Endpoints run containers.** With a container runtime (Docker / Podman)
+//! `CreateEndpoint` / `UpdateEndpoint` start the model's inference containers
+//! ([`runtime::lifecycle`], [`runtime::containers`]): the endpoint is
+//! `Creating` / `Updating` until they answer `GET /ping`, then `InService`. A
+//! failed create ends `Failed` with a `FailureReason`; a failed update rolls
+//! back to the previous configuration and only sets the `FailureReason`. The SageMaker
+//! Runtime operations (`InvokeEndpoint`, `InvokeEndpointWithResponseStream`,
+//! `InvokeEndpointAsync`, restJson1) share the `sagemaker` signing scope and
+//! are told apart from the control plane by the missing `X-Amz-Target`; they
+//! proxy to those containers (`runtime::invoke`, `runtime::async_invoke`).
+//! Without a container runtime creating an endpoint fails, unless
+//! `FAKECLOUD_SAGEMAKER_DISABLE_BACKEND=1` opts into control-plane-only
+//! endpoints.
 //!
 //! **What is real.** Every named resource family — models, endpoints, endpoint
 //! configs, training / processing / transform / labeling / compilation / AutoML
@@ -27,11 +44,17 @@
 //! `ValidationException` / `ResourceNotFound` / `ResourceInUse`.
 //!
 //! **Honest emulation choices (documented, not stubbed):**
-//! * This is the SageMaker **control plane** only. There is no ML execution
-//!   plane: training / processing / transform / AutoML / tuning jobs are
-//!   created, persisted and described, but no container is scheduled, no model
-//!   is trained, and no inference endpoint serves traffic. Jobs and endpoints
-//!   are not advanced through a live lifecycle by a background scheduler.
+//! * Training / processing / transform / AutoML / tuning jobs are created,
+//!   persisted and described, but no container is scheduled and no model is
+//!   trained; jobs are not advanced through a live lifecycle by a background
+//!   scheduler. Only endpoints (and the runtime API) run containers.
+//! * Endpoint gaps: containers get no execution-role credentials, `S3Prefix`
+//!   model data and multi-model `TargetModel` loading are not emulated,
+//!   inference components run no containers of their own, response streams are
+//!   delivered once the container finishes, queued async requests do not
+//!   survive a restart, `IncludeInferenceResponseIn` is ignored, there is no
+//!   Kubernetes backend, and CloudFormation-created endpoints start no
+//!   containers.
 //! * Timestamps are emitted as awsJson1.1 epoch-second JSON numbers.
 //! * A handful of resources whose `Describe*` identifier is a service-minted
 //!   Id / ARN distinct from the create-time Name (e.g. `Domain`, `ImageVersion`,
@@ -40,10 +63,14 @@
 
 pub mod generated;
 pub mod persistence;
+pub mod runtime;
 pub mod service;
 pub mod state;
 pub mod validate;
 
+pub use runtime::containers::{
+    backend_disabled, EndpointRuntime, DISABLE_ENV as BACKEND_DISABLE_ENV,
+};
 pub use service::{SageMakerService, SAGEMAKER_ACTIONS};
 pub use state::{
     SageMakerData, SageMakerSnapshot, SharedSageMakerState, SAGEMAKER_SNAPSHOT_SCHEMA_VERSION,

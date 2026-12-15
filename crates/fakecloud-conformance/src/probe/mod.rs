@@ -401,6 +401,7 @@ mod tests {
             ("ses", Protocol::Rest),
             ("bedrock", Protocol::Rest),
             ("bedrock-runtime", Protocol::Rest),
+            ("sagemaker-runtime", Protocol::Rest),
             ("scheduler", Protocol::Rest),
             ("pipes", Protocol::Rest),
         ];

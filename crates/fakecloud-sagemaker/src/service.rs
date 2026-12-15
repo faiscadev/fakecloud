@@ -17,11 +17,14 @@ use serde_json::{Map, Value};
 use tokio::sync::Mutex as AsyncMutex;
 
 use fakecloud_aws::arn::Arn;
+use fakecloud_core::delivery::DeliveryBus;
 use fakecloud_core::service::{AwsRequest, AwsResponse, AwsService, AwsServiceError};
 use fakecloud_persistence::SnapshotStore;
 
 use crate::generated::{OpMeta, Verb, OPS};
 use crate::persistence::save_snapshot;
+use crate::runtime::containers::EndpointRuntime;
+use crate::runtime::lifecycle::Lifecycle;
 use crate::state::SharedSageMakerState;
 
 mod actions;
@@ -53,9 +56,14 @@ pub const COMMON_ERRORS: &[&str] = &[
 ];
 
 pub struct SageMakerService {
-    state: SharedSageMakerState,
+    pub(crate) state: SharedSageMakerState,
     snapshot_store: Option<Arc<dyn SnapshotStore>>,
     snapshot_lock: Arc<AsyncMutex<()>>,
+    /// Drives endpoint containers; `None` when no container runtime is
+    /// available, which leaves endpoints control-plane only.
+    pub(crate) lifecycle: Option<Arc<Lifecycle>>,
+    /// Endpoints were asked to stay control-plane only (no containers ever).
+    pub(crate) control_plane_only: bool,
 }
 
 impl SageMakerService {
@@ -64,7 +72,28 @@ impl SageMakerService {
             state,
             snapshot_store: None,
             snapshot_lock: Arc::new(AsyncMutex::new(())),
+            lifecycle: None,
+            control_plane_only: false,
         }
+    }
+
+    /// Keep endpoints control-plane only: they are `InService` as soon as they
+    /// are configured and no container ever runs. Without this (and without a
+    /// container runtime) creating an endpoint fails.
+    pub fn control_plane_only(mut self) -> Self {
+        self.control_plane_only = true;
+        self
+    }
+
+    /// Run endpoints' containers on `runtime`, reading model artifacts from
+    /// `bus`'s S3.
+    pub fn with_endpoint_runtime(
+        mut self,
+        runtime: Arc<EndpointRuntime>,
+        bus: Option<Arc<DeliveryBus>>,
+    ) -> Self {
+        self.lifecycle = Some(Arc::new(Lifecycle::new(runtime, bus)));
+        self
     }
 
     pub fn with_snapshot_store(mut self, store: Arc<dyn SnapshotStore>) -> Self {
@@ -104,6 +133,12 @@ impl AwsService for SageMakerService {
     }
 
     async fn handle(&self, req: AwsRequest) -> Result<AwsResponse, AwsServiceError> {
+        // A control-plane request always carries `X-Amz-Target`; one without
+        // an operation is a SageMaker Runtime request (restJson1, routed by
+        // path), which shares this service's `sagemaker` signing scope.
+        if req.action.is_empty() {
+            return self.handle_runtime(req).await;
+        }
         let Some(meta) = OPS.iter().find(|m| m.op == req.action) else {
             return Err(AwsServiceError::action_not_implemented(
                 "sagemaker",
