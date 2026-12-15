@@ -802,6 +802,23 @@ async fn async_inference_runs_in_the_container_and_reports_through_s3_and_sns() 
         .await
         .unwrap();
     assert_eq!(both.status(), 400);
+    assert!(both.text().await.unwrap().contains("mutually exclusive"));
+
+    // Neither an inline body nor an InputLocation is rejected too.
+    let neither = reqwest::Client::new()
+        .post(format!(
+            "{}/endpoints/ep-async/async-invocations",
+            e.server.endpoint()
+        ))
+        .header(
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/sagemaker/aws4_request, SignedHeaders=host, Signature=x",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(neither.status(), 400);
+    assert!(neither.text().await.unwrap().contains("ValidationError"));
 
     // A plain endpoint takes no async requests.
     e.config("plain", vec![variant("AllTraffic", "m", 1, 1.0)])
