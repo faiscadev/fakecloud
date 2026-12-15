@@ -133,10 +133,12 @@ ECS), an endpoint runs real inference containers:
 - `ModelDataUrl` (a `tar.gz` or a single object in fakecloud S3) is copied into
   `/opt/ml/model` before the container starts.
 - An update starts new containers beside the old ones and swaps once all are
-  ready, so a failed update leaves the old containers serving: the endpoint
-  goes back to `InService` on its previous configuration with a
-  `FailureReason` (an endpoint that was already `Failed` stays `Failed`).
-  A failed create leaves the endpoint `Failed` with a `FailureReason`.
+  ready. A failed update of an `InService` endpoint leaves the old containers
+  serving: the endpoint goes back to `InService` on its previous configuration
+  with a `FailureReason`. An endpoint that was already `Failed` has no
+  containers serving, so a failed update leaves it `Failed` (with a
+  `FailureReason`) and still without serving containers. A failed create
+  leaves the endpoint `Failed` with a `FailureReason`.
 - `DeleteEndpoint`, a server reset and shutdown remove the containers. After a
   restart, persisted endpoints are brought back up (shown as `Updating` until
   they answer).
