@@ -501,6 +501,55 @@ async fn a_later_update_that_fails_returns_to_what_the_earlier_pass_started() {
 }
 
 #[tokio::test]
+async fn an_endpoint_created_again_mid_bring_up_does_not_inherit_the_deleted_one() {
+    let fake = Fake::start().await;
+    fake.flag("slow-create", "");
+    let svc = service_on(&fake, shared_state());
+    model(&svc, "m1", "img:1").await;
+    config(&svc, "cfg1", "m1", 1).await;
+    // The second endpoint's configuration names a model that does not exist.
+    config(&svc, "cfg-bad", "no-such-model", 1).await;
+    ok(
+        &svc,
+        "CreateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg1"}),
+    )
+    .await;
+    for _ in 0..200 {
+        if !fake.calls("create").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fake.calls("create").len(), 1);
+    assert_eq!(status(&describe(&svc, "ep").await), "Creating");
+
+    // Delete it and create one of the same name while the first bring-up is
+    // still running; the new one cannot come up.
+    ok(&svc, "DeleteEndpoint", json!({"EndpointName": "ep"})).await;
+    ok(
+        &svc,
+        "CreateEndpoint",
+        json!({"EndpointName": "ep", "EndpointConfigName": "cfg-bad"}),
+    )
+    .await;
+
+    // The new endpoint failed on its own: it did not fall back to the deleted
+    // endpoint's configuration, and the deleted endpoint's container is gone.
+    let d = settled(&svc, "ep").await;
+    assert_eq!(status(&d), "Failed", "{d}");
+    assert_eq!(d["EndpointConfigName"], "cfg-bad");
+    for _ in 0..100 {
+        if fake.rt.variants(ARN).is_none() && !fake.calls("rm").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(fake.rt.variants(ARN).is_none());
+    assert!(fake.calls("rm").iter().any(|l| l.ends_with("cid1")));
+}
+
+#[tokio::test]
 async fn endpoints_in_service_are_brought_back_after_a_restart() {
     let fake = Fake::start().await;
     let state = shared_state();

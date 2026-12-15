@@ -123,6 +123,11 @@ pub struct EndpointRuntime {
     inflight: Arc<Mutex<HashMap<String, usize>>>,
     locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     closed: Arc<AtomicBool>,
+    /// Per-endpoint count of deletions, and a count of resets: together the
+    /// incarnation of an endpoint key. A convergence pass that started under
+    /// an earlier one converged a deleted endpoint.
+    generations: Arc<Mutex<HashMap<String, u64>>>,
+    resets: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl EndpointRuntime {
@@ -159,6 +164,8 @@ impl EndpointRuntime {
             inflight: Arc::new(Mutex::new(HashMap::new())),
             locks: Arc::new(Mutex::new(HashMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
+            generations: Arc::new(Mutex::new(HashMap::new())),
+            resets: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -340,6 +347,27 @@ impl EndpointRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Which incarnation of endpoint `key` is current: it changes whenever the
+    /// endpoint is deleted ([`Self::retire`]) or the state is reset
+    /// ([`Self::retire_all`]).
+    pub fn incarnation(&self, key: &str) -> (u64, u64) {
+        (
+            self.generations.lock().get(key).copied().unwrap_or(0),
+            self.resets.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Mark endpoint `key` deleted: whatever a convergence pass in flight is
+    /// doing belongs to an incarnation that no longer exists.
+    pub fn retire(&self, key: &str) {
+        *self.generations.lock().entry(key.to_string()).or_default() += 1;
+    }
+
+    /// Mark every endpoint deleted (a state reset).
+    pub fn retire_all(&self) {
+        self.resets.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Stop tracking endpoint `key` and hand back the ids of its containers,

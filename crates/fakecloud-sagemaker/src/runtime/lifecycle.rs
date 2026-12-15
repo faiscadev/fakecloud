@@ -63,6 +63,10 @@ pub struct Rollback {
     /// Whether the endpoint was `Failed` before the update: it has nothing
     /// serving, so a failed update leaves it `Failed`, not `InService`.
     pub was_failed: bool,
+    /// The incarnation of the endpoint this baseline belongs to
+    /// ([`EndpointRuntime::incarnation`]): a baseline never carries over to an
+    /// endpoint created again under the same name.
+    pub incarnation: (u64, u64),
 }
 
 impl Rollback {
@@ -72,6 +76,7 @@ impl Rollback {
             config_name: endpoint.get("EndpointConfigName").cloned(),
             variants: endpoint.get("ProductionVariants").cloned(),
             was_failed: endpoint.get("EndpointStatus").and_then(Value::as_str) == Some("Failed"),
+            incarnation: (0, 0),
         }
     }
 
@@ -153,6 +158,10 @@ impl Lifecycle {
         rollback: Option<Rollback>,
     ) {
         let key = endpoint_key(state, account, region, name);
+        let rollback = rollback.map(|r| Rollback {
+            incarnation: self.runtime.incarnation(&key),
+            ..r
+        });
         {
             let mut c = self.convergence.lock();
             if !c.running.insert(key.clone()) {
@@ -184,6 +193,9 @@ impl Lifecycle {
             // `None`: the endpoint was deleted while this ran. The snapshot
             // is what this pass converges on: if it succeeds it is what runs,
             // and so what a later change that fails must go back to.
+            // Read before the state: a delete between the two can only make
+            // this pass look stale (a needless redo), never current.
+            let incarnation = self.runtime.incarnation(&key);
             let (spec, serving) = {
                 let g = state.read();
                 let found = g
@@ -196,10 +208,19 @@ impl Lifecycle {
                         .and_then(|k| found.and_then(|d| d.get_resource("Endpoint", &k)))
                         .map(|r| Rollback {
                             was_failed: false,
+                            incarnation,
                             ..Rollback::of(r)
                         }),
                 )
             };
+            // A baseline from before the endpoint was deleted and created
+            // again is not this endpoint's.
+            if rollback
+                .as_ref()
+                .is_some_and(|r| r.incarnation != incarnation)
+            {
+                rollback = None;
+            }
             let Some(spec) = spec else {
                 self.finish(&key);
                 self.teardown_if_gone(&state, &key, &account, &name).await;
@@ -213,6 +234,15 @@ impl Lifecycle {
                     .map_err(|e| e.to_string()),
                 Err(reason) => Err(reason.clone()),
             };
+            // The endpoint was deleted (and perhaps created again) while this
+            // pass ran: what it started belongs to the deleted one. Remove
+            // that and converge the current endpoint from scratch.
+            if self.runtime.incarnation(&key) != incarnation {
+                let ids = self.runtime.detach(&key);
+                self.runtime.remove_ids(&ids).await;
+                rollback = None;
+                continue;
+            }
             // A change that arrived during the pass needs another one before
             // the endpoint can report a settled status. Settling under the
             // convergence lock keeps a racing request from being overwritten.
@@ -328,6 +358,7 @@ impl Lifecycle {
         // Detach now, while the endpoint is known to be the deleted one: a
         // same-named endpoint created before the removal runs must keep its
         // own containers.
+        self.runtime.retire(&key);
         let ids = self.runtime.detach(&key);
         let runtime = self.runtime.clone();
         tokio::spawn(async move { runtime.remove_ids(&ids).await });
