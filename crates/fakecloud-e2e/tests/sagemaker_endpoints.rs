@@ -18,7 +18,9 @@ async fn client(server: &TestServer) -> aws_sdk_sagemaker::Client {
     aws_sdk_sagemaker::Client::from_conf(conf)
 }
 
-/// Serves `200` to anything; returns the port.
+/// A fake inference container: `/ping` is 200, `/invocations` echoes the body
+/// upper-cased (400 `bad input` when it is `bad`) and reflects the custom
+/// attributes header. Returns the port.
 async fn ping_server() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -28,11 +30,50 @@ async fn ping_server() -> u16 {
                 return;
             };
             tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                let text = loop {
+                    let r = s.read(&mut buf[n..]).await.unwrap_or(0);
+                    n += r;
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if n >= i + 4 + len {
+                            break text;
+                        }
+                    }
+                    if r == 0 {
+                        break text;
+                    }
+                };
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                let resp = if text.starts_with("GET /ping") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if body == "bad" {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbad input".to_string()
+                } else {
+                    let attrs = text
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .starts_with("x-amzn-sagemaker-custom-attributes:")
+                                .then(|| l.split_once(':').unwrap().1.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let out = body.to_uppercase();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Amzn-SageMaker-Custom-Attributes: {attrs}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                        out.len()
+                    )
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
             });
         }
     });
@@ -140,4 +181,91 @@ async fn endpoint_runs_containers_and_deleting_it_removes_them() {
         "containers were not removed: {}",
         std::fs::read_to_string(&log).unwrap()
     );
+}
+
+#[tokio::test]
+async fn invoke_endpoint_proxies_to_the_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = ping_server().await;
+    let (cli, _log) = fake_cli(dir.path(), port);
+    let server = TestServer::start_with_env(&[("FAKECLOUD_CONTAINER_CLI", &cli)]).await;
+    let c = client(&server).await;
+    c.create_model()
+        .model_name("m")
+        .execution_role_arn("arn:aws:iam::123456789012:role/r")
+        .primary_container(ContainerDefinition::builder().image("my/image:1").build())
+        .send()
+        .await
+        .unwrap();
+    c.create_endpoint_config()
+        .endpoint_config_name("cfg")
+        .production_variants(
+            ProductionVariant::builder()
+                .variant_name("AllTraffic")
+                .model_name("m")
+                .initial_instance_count(1)
+                .instance_type(ProductionVariantInstanceType::MlM5Large)
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    c.create_endpoint()
+        .endpoint_name("ep")
+        .endpoint_config_name("cfg")
+        .send()
+        .await
+        .unwrap();
+    wait_status(&c, "ep", EndpointStatus::InService).await;
+
+    let conf = aws_sdk_sagemakerruntime::config::Builder::from(&server.aws_config().await).build();
+    let rt = aws_sdk_sagemakerruntime::Client::from_conf(conf);
+
+    let ok = rt
+        .invoke_endpoint()
+        .endpoint_name("ep")
+        .content_type("text/plain")
+        .custom_attributes("trace=1")
+        .body(aws_sdk_sagemakerruntime::primitives::Blob::new("hello"))
+        .send()
+        .await
+        .expect("invoke_endpoint");
+    assert_eq!(ok.body().unwrap().as_ref(), b"HELLO");
+    assert_eq!(ok.content_type(), Some("text/plain"));
+    assert_eq!(ok.invoked_production_variant(), Some("AllTraffic"));
+    assert_eq!(ok.custom_attributes(), Some("trace=1"));
+
+    let bad = rt
+        .invoke_endpoint()
+        .endpoint_name("ep")
+        .body(aws_sdk_sagemakerruntime::primitives::Blob::new("bad"))
+        .send()
+        .await
+        .expect_err("model error")
+        .into_service_error();
+    match bad {
+        aws_sdk_sagemakerruntime::operation::invoke_endpoint::InvokeEndpointError::ModelError(
+            e,
+        ) => {
+            assert_eq!(e.original_status_code(), Some(400));
+            assert_eq!(e.original_message(), Some("bad input"));
+        }
+        other => panic!("expected ModelError, got {other:?}"),
+    }
+
+    let missing = rt
+        .invoke_endpoint()
+        .endpoint_name("ep")
+        .target_variant("Nope")
+        .body(aws_sdk_sagemakerruntime::primitives::Blob::new("x"))
+        .send()
+        .await
+        .expect_err("validation error")
+        .into_service_error();
+    assert!(matches!(
+        missing,
+        aws_sdk_sagemakerruntime::operation::invoke_endpoint::InvokeEndpointError::ValidationError(
+            _
+        )
+    ));
 }

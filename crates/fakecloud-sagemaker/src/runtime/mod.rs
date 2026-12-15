@@ -26,6 +26,7 @@ use containers::EndpointRuntime;
 use lifecycle::Lifecycle;
 
 pub mod containers;
+pub(crate) mod invoke;
 pub mod lifecycle;
 pub mod spec;
 #[cfg(test)]
@@ -201,12 +202,72 @@ impl SageMakerService {
         validate::endpoint_name(&endpoint)?;
         validate_request(op, &req)?;
         self.require_endpoint(&req.account_id, &endpoint)?;
-        // No endpoint runs an inference container yet.
-        Err(AwsServiceError::aws_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ServiceUnavailable",
-            format!("Endpoint {endpoint} has no running inference containers."),
-        ))
+        match op {
+            RuntimeOp::Sync => self.invoke_endpoint(&req, &endpoint).await,
+            RuntimeOp::Async | RuntimeOp::ResponseStream => Err(AwsServiceError::aws_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                format!("{} is not available yet.", op.name()),
+            )),
+        }
+    }
+
+    /// `InvokeEndpoint`.
+    async fn invoke_endpoint(
+        &self,
+        req: &AwsRequest,
+        endpoint: &str,
+    ) -> Result<AwsResponse, AwsServiceError> {
+        let (status, key) = {
+            let g = self.state.read();
+            let data = g.get(&req.account_id);
+            let status = data
+                .and_then(|d| {
+                    d.resolve_key("Endpoint", endpoint)
+                        .and_then(|k| d.get_resource("Endpoint", &k))
+                })
+                .and_then(|r| r.get("EndpointStatus"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let key = data
+                .and_then(|d| lifecycle::endpoint_arn(d, endpoint))
+                .unwrap_or_default();
+            (status, key)
+        };
+        // An endpoint keeps serving while it is being updated.
+        let serving = matches!(
+            status.as_deref(),
+            None | Some("InService" | "Updating" | "SystemUpdating" | "RollingBack")
+        );
+        if !serving {
+            return Err(AwsServiceError::aws_error(
+                StatusCode::BAD_REQUEST,
+                "ValidationError",
+                format!(
+                    "Endpoint {endpoint} of account {} is not in service.",
+                    req.account_id
+                ),
+            ));
+        }
+        let Some(runtime) = self.endpoint_runtime() else {
+            return Err(AwsServiceError::aws_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                format!(
+                    "Endpoint {endpoint} has no running inference containers: fakecloud has no container runtime."
+                ),
+            ));
+        };
+        let variants = runtime.variants(&key).unwrap_or_default();
+        let text = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok());
+        let steer = invoke::Steering {
+            target_variant: text("x-amzn-sagemaker-target-variant"),
+            target_container: text("x-amzn-sagemaker-target-container-hostname"),
+            session_id: text("x-amzn-sagemaker-session-id"),
+        };
+        let selected = invoke::select(&variants, steer, invoke::roll(), invoke::next_tick())
+            .map_err(|e| invoke::select_error(e, endpoint, &req.account_id))?;
+        invoke::invoke(runtime.http(), &selected, req).await
     }
 
     /// The stored endpoint record, or the not-found `ValidationError`.

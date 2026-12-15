@@ -187,6 +187,11 @@ impl EndpointRuntime {
         })
     }
 
+    /// The HTTP client used to talk to containers.
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// The endpoint ARNs whose containers this runtime tracks.
     pub fn tracked_endpoints(&self) -> Vec<String> {
         self.endpoints.lock().keys().cloned().collect()
