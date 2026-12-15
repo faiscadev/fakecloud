@@ -157,6 +157,33 @@ impl EndpointRuntime {
         })
     }
 
+    /// A runtime that already tracks `variants` for endpoint `key`, with no
+    /// container engine behind it.
+    #[cfg(test)]
+    pub(crate) fn for_tests(key: &str, variants: Vec<VariantView>) -> Self {
+        let net = HostNetworking {
+            host_alias: "host.docker.internal".into(),
+            add_host_arg: None,
+            sibling_host: "127.0.0.1".into(),
+        };
+        let rt = Self::with_cli("true".into(), net, 4566).unwrap();
+        let tracked = variants
+            .into_iter()
+            .map(|v| TrackedVariant {
+                spec: VariantSpec {
+                    name: v.name,
+                    model_name: None,
+                    containers: Vec::new(),
+                    serial: v.serial,
+                },
+                weight: v.weight,
+                instances: v.instances,
+            })
+            .collect();
+        rt.endpoints.lock().insert(key.to_string(), tracked);
+        rt
+    }
+
     pub fn cli_name(&self) -> &str {
         &self.cli
     }

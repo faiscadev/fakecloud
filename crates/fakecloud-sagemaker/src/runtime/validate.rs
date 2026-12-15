@@ -192,6 +192,96 @@ pub(crate) fn session_id(value: &str) -> Result<(), AwsServiceError> {
     Ok(())
 }
 
+/// `InputLocationHeader`: 1-1024 characters of `^(https|s3)://([^/]+)/?(.*)$`.
+pub(crate) fn input_location(value: &str) -> Result<(), AwsServiceError> {
+    check_length(value, "inputLocation", 1, 1024)?;
+    let rest = value
+        .strip_prefix("s3://")
+        .or_else(|| value.strip_prefix("https://"));
+    if !rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/')) || value.contains('\n') {
+        return Err(constraint_error(
+            value,
+            "inputLocation",
+            "Member must satisfy regular expression pattern: ^(https|s3)://([^/]+)/?(.*)$",
+        ));
+    }
+    Ok(())
+}
+
+/// `S3OutputPathExtensionHeader`: 1-512 characters of
+/// `^(?!s3:|https:)[a-zA-Z0-9!_.*'()/-]+$`.
+pub(crate) fn s3_output_path_extension(value: &str) -> Result<(), AwsServiceError> {
+    check_length(value, "s3OutputPathExtension", 1, 512)?;
+    let ok = !value.starts_with("s3:")
+        && !value.starts_with("https:")
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!_.*'()/-".contains(c));
+    if !ok {
+        return Err(constraint_error(
+            value,
+            "s3OutputPathExtension",
+            "Member must satisfy regular expression pattern: \
+             ^(?!s3:|https:)[a-zA-Z0-9!_.*'()/-]+$",
+        ));
+    }
+    Ok(())
+}
+
+/// `FilenameHeader`: 1-32 characters of
+/// `^(?!.*\..*\.)[a-zA-Z0-9][a-zA-Z0-9-_\.]*$` (at most one dot).
+pub(crate) fn filename(value: &str) -> Result<(), AwsServiceError> {
+    check_length(value, "filename", 1, 32)?;
+    let ok = value
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        && value.matches('.').count() < 2;
+    if !ok {
+        return Err(constraint_error(
+            value,
+            "filename",
+            "Member must satisfy regular expression pattern: \
+             ^(?!.*\\..*\\.)[a-zA-Z0-9][a-zA-Z0-9-_\\.]*$",
+        ));
+    }
+    Ok(())
+}
+
+fn check_range(value: &str, member: &str, min: i64, max: i64) -> Result<(), AwsServiceError> {
+    let Ok(n) = value.trim().parse::<i64>() else {
+        return Err(constraint_error(value, member, "Member must be an integer"));
+    };
+    if n > max {
+        return Err(constraint_error(
+            value,
+            member,
+            &format!("Member must have value less than or equal to {max}"),
+        ));
+    }
+    if n < min {
+        return Err(constraint_error(
+            value,
+            member,
+            &format!("Member must have value greater than or equal to {min}"),
+        ));
+    }
+    Ok(())
+}
+
+/// `RequestTTLSecondsHeader`: 60-21600.
+pub(crate) fn request_ttl_seconds(value: &str) -> Result<(), AwsServiceError> {
+    check_range(value, "requestTTLSeconds", 60, 21_600)
+}
+
+/// `InvocationTimeoutSecondsHeader`: 1-3600.
+pub(crate) fn invocation_timeout_seconds(value: &str) -> Result<(), AwsServiceError> {
+    check_range(value, "invocationTimeoutSeconds", 1, 3_600)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +341,40 @@ mod tests {
             &"a".repeat(1025),
             "customAttributes"
         )));
+    }
+
+    #[test]
+    fn async_headers_follow_the_model() {
+        assert!(input_location("s3://b/k").is_ok());
+        assert!(input_location("https://h/p").is_ok());
+        for bad in ["", "s3://", "s3:///k", "http://b/k", "b/k"] {
+            assert!(is_validation_error(input_location(bad)), "{bad:?}");
+        }
+        assert!(s3_output_path_extension("a/b_c-1.2").is_ok());
+        for bad in ["", "s3:x", "https:x", "a b", "a?b"] {
+            assert!(
+                is_validation_error(s3_output_path_extension(bad)),
+                "{bad:?}"
+            );
+        }
+        for ok in ["out", "a.json", "A-1_b.c"] {
+            assert!(filename(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-a", "a.b.c", "a b", &"a".repeat(33)] {
+            assert!(is_validation_error(filename(bad)), "{bad:?}");
+        }
+        assert!(request_ttl_seconds("60").is_ok() && request_ttl_seconds("21600").is_ok());
+        for bad in ["59", "21601", "x", ""] {
+            assert!(is_validation_error(request_ttl_seconds(bad)), "{bad:?}");
+        }
+        assert!(
+            invocation_timeout_seconds("1").is_ok() && invocation_timeout_seconds("3600").is_ok()
+        );
+        for bad in ["0", "3601", "-1"] {
+            assert!(
+                is_validation_error(invocation_timeout_seconds(bad)),
+                "{bad:?}"
+            );
+        }
     }
 }

@@ -25,6 +25,7 @@ use crate::service::{Ctx, SageMakerService};
 use containers::EndpointRuntime;
 use lifecycle::Lifecycle;
 
+pub(crate) mod async_invoke;
 pub mod containers;
 pub(crate) mod eventstream;
 pub(crate) mod invoke;
@@ -206,11 +207,7 @@ impl SageMakerService {
         match op {
             RuntimeOp::Sync => self.invoke_endpoint(&req, &endpoint).await,
             RuntimeOp::ResponseStream => self.invoke_endpoint_stream(&req, &endpoint).await,
-            RuntimeOp::Async => Err(AwsServiceError::aws_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ServiceUnavailable",
-                format!("{} is not available yet.", op.name()),
-            )),
+            RuntimeOp::Async => self.invoke_endpoint_async(&req, &endpoint),
         }
     }
 
@@ -234,12 +231,125 @@ impl SageMakerService {
         invoke::invoke_stream(runtime.http(), &selected, req).await
     }
 
+    /// `InvokeEndpointAsync`: accept the request and run it in the background.
+    fn invoke_endpoint_async(
+        &self,
+        req: &AwsRequest,
+        endpoint: &str,
+    ) -> Result<AwsResponse, AwsServiceError> {
+        let (runtime, key) = self.serving_endpoint(req, endpoint)?;
+        let text = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok());
+        let input_location = text("x-amzn-sagemaker-inputlocation");
+        match (req.body.is_empty(), input_location) {
+            (false, Some(_)) => {
+                return Err(validate::validation_error(
+                    "Body and InputLocation are mutually exclusive; provide exactly one of them.",
+                ))
+            }
+            (true, None) => {
+                return Err(validate::validation_error(
+                    "Either Body or InputLocation must be provided.",
+                ))
+            }
+            _ => {}
+        }
+        if req.body.len() > async_invoke::MAX_INLINE_BODY {
+            return Err(validate::validation_error(format!(
+                "1 validation error detected: Value at 'body' failed to satisfy constraint: \
+                 Member must have length less than or equal to {}",
+                async_invoke::MAX_INLINE_BODY
+            )));
+        }
+        let config = {
+            let g = self.state.read();
+            g.get(&req.account_id)
+                .and_then(|d| {
+                    let endpoint_rec =
+                        d.get_resource("Endpoint", &d.resolve_key("Endpoint", endpoint)?)?;
+                    let cfg = endpoint_rec.get("EndpointConfigName")?.as_str()?;
+                    d.get_resource("EndpointConfig", &d.resolve_key("EndpointConfig", cfg)?)
+                        .and_then(async_invoke::AsyncConfig::from_record)
+                })
+                .ok_or_else(|| async_invoke::not_async(endpoint, &req.account_id))?
+        };
+        let lifecycle = self.lifecycle().expect("a runtime implies a lifecycle");
+        let Some(bus) = lifecycle.bus().cloned() else {
+            return Err(AwsServiceError::aws_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                "fakecloud has no S3 to read inputs from and write results to.",
+            ));
+        };
+        let inference_id = text("x-amzn-sagemaker-inference-id")
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let locations = async_invoke::locations(
+            &config,
+            &inference_id,
+            text("x-amzn-sagemaker-s3outputpathextension"),
+            text("x-amzn-sagemaker-filename"),
+        )
+        .ok_or_else(|| {
+            validate::validation_error(format!(
+                "The asynchronous output path of endpoint {endpoint} is not an s3:// location."
+            ))
+        })?;
+        let instances: usize = runtime
+            .variants(&key)
+            .unwrap_or_default()
+            .iter()
+            .map(|v| v.instances.len())
+            .sum();
+        let slots = lifecycle.async_slots(&key, async_invoke::slot_count(&config, instances));
+        let response = async_invoke::accepted(&inference_id, &locations);
+        let job = async_invoke::Job {
+            runtime: runtime.clone(),
+            bus,
+            slots,
+            config,
+            account: req.account_id.clone(),
+            region: req.region.clone(),
+            endpoint: endpoint.to_string(),
+            endpoint_key: key,
+            inference_id,
+            locations,
+            headers: req.headers.clone(),
+            inline_body: (!req.body.is_empty()).then(|| req.body.clone()),
+            input_location: input_location.map(str::to_string),
+            ttl: async_invoke::ttl(&req.headers),
+            timeout: async_invoke::timeout(&req.headers),
+            received: chrono::Utc::now(),
+        };
+        tokio::spawn(async_invoke::run(job));
+        Ok(response)
+    }
+
     /// Check the endpoint serves traffic and choose where the request goes.
     fn route_invocation(
         &self,
         req: &AwsRequest,
         endpoint: &str,
     ) -> Result<(&Arc<EndpointRuntime>, invoke::Selected), AwsServiceError> {
+        let (runtime, key) = self.serving_endpoint(req, endpoint)?;
+        let variants = runtime.variants(&key).unwrap_or_default();
+        let text = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok());
+        let steer = invoke::Steering {
+            target_variant: text("x-amzn-sagemaker-target-variant"),
+            target_container: text("x-amzn-sagemaker-target-container-hostname"),
+            session_id: text("x-amzn-sagemaker-session-id"),
+        };
+        let selected = invoke::select(&variants, steer, invoke::roll(), invoke::next_tick())
+            .map_err(|e| invoke::select_error(e, endpoint, &req.account_id))?;
+        Ok((runtime, selected))
+    }
+
+    /// The container runtime and ARN of endpoint `endpoint`, once it is known
+    /// to take traffic.
+    fn serving_endpoint(
+        &self,
+        req: &AwsRequest,
+        endpoint: &str,
+    ) -> Result<(&Arc<EndpointRuntime>, String), AwsServiceError> {
         let (status, key) = {
             let g = self.state.read();
             let data = g.get(&req.account_id);
@@ -280,16 +390,7 @@ impl SageMakerService {
                 ),
             ));
         };
-        let variants = runtime.variants(&key).unwrap_or_default();
-        let text = |name: &str| req.headers.get(name).and_then(|v| v.to_str().ok());
-        let steer = invoke::Steering {
-            target_variant: text("x-amzn-sagemaker-target-variant"),
-            target_container: text("x-amzn-sagemaker-target-container-hostname"),
-            session_id: text("x-amzn-sagemaker-session-id"),
-        };
-        let selected = invoke::select(&variants, steer, invoke::roll(), invoke::next_tick())
-            .map_err(|e| invoke::select_error(e, endpoint, &req.account_id))?;
-        Ok((runtime, selected))
+        Ok((runtime, key))
     }
 
     /// The stored endpoint record, or the not-found `ValidationError`.
@@ -354,7 +455,27 @@ fn header_checks(op: RuntimeOp) -> Vec<(&'static str, HeaderCheck)> {
                 checks.push(("x-amzn-sagemaker-accept", validate::accept));
             }
         }
-        RuntimeOp::Async => {}
+        RuntimeOp::Async => checks.extend([
+            (
+                "x-amzn-sagemaker-content-type",
+                validate::content_type as HeaderCheck,
+            ),
+            ("x-amzn-sagemaker-accept", validate::accept),
+            ("x-amzn-sagemaker-inputlocation", validate::input_location),
+            (
+                "x-amzn-sagemaker-s3outputpathextension",
+                validate::s3_output_path_extension,
+            ),
+            ("x-amzn-sagemaker-filename", validate::filename),
+            (
+                "x-amzn-sagemaker-requestttlseconds",
+                validate::request_ttl_seconds,
+            ),
+            (
+                "x-amzn-sagemaker-invocationtimeoutseconds",
+                validate::invocation_timeout_seconds,
+            ),
+        ]),
     }
     checks
 }

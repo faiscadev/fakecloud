@@ -330,3 +330,264 @@ async fn invoke_endpoint_with_response_stream_delivers_the_chunks() {
     }
     assert_eq!(got, b"abcdef");
 }
+
+async fn poll_object(s3: &aws_sdk_s3::Client, bucket: &str, key: &str) -> Vec<u8> {
+    for _ in 0..100 {
+        if let Ok(o) = s3.get_object().bucket(bucket).key(key).send().await {
+            return o.body.collect().await.unwrap().into_bytes().to_vec();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("s3://{bucket}/{key} never appeared");
+}
+
+#[tokio::test]
+async fn invoke_endpoint_async_writes_results_to_s3_and_notifies() {
+    use aws_sdk_sagemaker::types::{
+        AsyncInferenceConfig, AsyncInferenceNotificationConfig, AsyncInferenceOutputConfig,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = ping_server().await;
+    let (cli, _log) = fake_cli(dir.path(), port);
+    let server = TestServer::start_with_env(&[("FAKECLOUD_CONTAINER_CLI", &cli)]).await;
+    let c = client(&server).await;
+    let s3 = server.s3_client().await;
+    let sns = server.sns_client().await;
+    let sqs = server.sqs_client().await;
+
+    s3.create_bucket().bucket("async-io").send().await.unwrap();
+    let topic = sns
+        .create_topic()
+        .name("results")
+        .send()
+        .await
+        .unwrap()
+        .topic_arn
+        .unwrap();
+    let queue = sqs
+        .create_queue()
+        .queue_name("results")
+        .send()
+        .await
+        .unwrap()
+        .queue_url
+        .unwrap();
+    let queue_arn = sqs
+        .get_queue_attributes()
+        .queue_url(&queue)
+        .attribute_names(aws_sdk_sqs::types::QueueAttributeName::QueueArn)
+        .send()
+        .await
+        .unwrap()
+        .attributes
+        .unwrap()
+        .remove(&aws_sdk_sqs::types::QueueAttributeName::QueueArn)
+        .unwrap();
+    sns.subscribe()
+        .topic_arn(&topic)
+        .protocol("sqs")
+        .endpoint(&queue_arn)
+        .send()
+        .await
+        .unwrap();
+
+    c.create_model()
+        .model_name("m")
+        .execution_role_arn("arn:aws:iam::123456789012:role/r")
+        .primary_container(ContainerDefinition::builder().image("my/image:1").build())
+        .send()
+        .await
+        .unwrap();
+    c.create_endpoint_config()
+        .endpoint_config_name("cfg")
+        .production_variants(
+            ProductionVariant::builder()
+                .variant_name("AllTraffic")
+                .model_name("m")
+                .initial_instance_count(1)
+                .instance_type(ProductionVariantInstanceType::MlM5Large)
+                .build(),
+        )
+        .async_inference_config(
+            AsyncInferenceConfig::builder()
+                .output_config(
+                    AsyncInferenceOutputConfig::builder()
+                        .s3_output_path("s3://async-io/out")
+                        .notification_config(
+                            AsyncInferenceNotificationConfig::builder()
+                                .success_topic(&topic)
+                                .error_topic(&topic)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    c.create_endpoint()
+        .endpoint_name("ep")
+        .endpoint_config_name("cfg")
+        .send()
+        .await
+        .unwrap();
+    wait_status(&c, "ep", EndpointStatus::InService).await;
+
+    let conf = aws_sdk_sagemakerruntime::config::Builder::from(&server.aws_config().await).build();
+    let rt = aws_sdk_sagemakerruntime::Client::from_conf(conf);
+
+    // A request whose input lives in S3.
+    s3.put_object()
+        .bucket("async-io")
+        .key("in/a.txt")
+        .body("hello".as_bytes().to_vec().into())
+        .send()
+        .await
+        .unwrap();
+    let accepted = rt
+        .invoke_endpoint_async()
+        .endpoint_name("ep")
+        .input_location("s3://async-io/in/a.txt")
+        .content_type("text/plain")
+        .inference_id("job-1")
+        .send()
+        .await
+        .expect("invoke_endpoint_async");
+    assert_eq!(accepted.inference_id(), Some("job-1"));
+    assert_eq!(
+        accepted.output_location(),
+        Some("s3://async-io/out/job-1.out")
+    );
+    assert_eq!(
+        accepted.failure_location(),
+        Some("s3://async-io/out/job-1-error.out")
+    );
+    assert_eq!(
+        poll_object(&s3, "async-io", "out/job-1.out").await,
+        b"HELLO"
+    );
+
+    let msg = loop {
+        let r = sqs
+            .receive_message()
+            .queue_url(&queue)
+            .wait_time_seconds(1)
+            .send()
+            .await
+            .unwrap();
+        if let Some(m) = r.messages().first() {
+            break m.body().unwrap().to_string();
+        }
+    };
+    let envelope: serde_json::Value = serde_json::from_str(&msg).unwrap();
+    let event: serde_json::Value =
+        serde_json::from_str(envelope["Message"].as_str().unwrap()).unwrap();
+    assert_eq!(event["invocationStatus"], "Completed");
+    assert_eq!(event["inferenceId"], "job-1");
+    assert_eq!(
+        event["responseParameters"]["outputLocation"],
+        "s3://async-io/out/job-1.out"
+    );
+
+    // A request the container rejects lands at the failure location.
+    s3.put_object()
+        .bucket("async-io")
+        .key("in/bad.txt")
+        .body("bad".as_bytes().to_vec().into())
+        .send()
+        .await
+        .unwrap();
+    rt.invoke_endpoint_async()
+        .endpoint_name("ep")
+        .input_location("s3://async-io/in/bad.txt")
+        .inference_id("job-2")
+        .send()
+        .await
+        .unwrap();
+    let failure = poll_object(&s3, "async-io", "out/job-2-error.out").await;
+    assert!(String::from_utf8_lossy(&failure).contains("bad input"));
+
+    // Without an inference id one is generated, and the filename is honoured.
+    let generated = rt
+        .invoke_endpoint_async()
+        .endpoint_name("ep")
+        .input_location("s3://async-io/in/a.txt")
+        .filename("named.json")
+        .send()
+        .await
+        .unwrap();
+    assert!(!generated.inference_id().unwrap().is_empty());
+    assert_eq!(
+        generated.output_location(),
+        Some("s3://async-io/out/named.json")
+    );
+
+    // Neither an input nor a body is a validation error; so is an endpoint
+    // with no AsyncInferenceConfig.
+    let err = rt
+        .invoke_endpoint_async()
+        .endpoint_name("ep")
+        .send()
+        .await
+        .expect_err("no input")
+        .into_service_error();
+    assert!(matches!(
+        err,
+        aws_sdk_sagemakerruntime::operation::invoke_endpoint_async::InvokeEndpointAsyncError::ValidationError(_)
+    ));
+}
+
+#[tokio::test]
+async fn invoke_endpoint_async_needs_an_async_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = ping_server().await;
+    let (cli, _log) = fake_cli(dir.path(), port);
+    let server = TestServer::start_with_env(&[("FAKECLOUD_CONTAINER_CLI", &cli)]).await;
+    let c = client(&server).await;
+    c.create_model()
+        .model_name("m")
+        .execution_role_arn("arn:aws:iam::123456789012:role/r")
+        .primary_container(ContainerDefinition::builder().image("my/image:1").build())
+        .send()
+        .await
+        .unwrap();
+    c.create_endpoint_config()
+        .endpoint_config_name("cfg")
+        .production_variants(
+            ProductionVariant::builder()
+                .variant_name("AllTraffic")
+                .model_name("m")
+                .initial_instance_count(1)
+                .instance_type(ProductionVariantInstanceType::MlM5Large)
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    c.create_endpoint()
+        .endpoint_name("ep")
+        .endpoint_config_name("cfg")
+        .send()
+        .await
+        .unwrap();
+    wait_status(&c, "ep", EndpointStatus::InService).await;
+    let conf = aws_sdk_sagemakerruntime::config::Builder::from(&server.aws_config().await).build();
+    let rt = aws_sdk_sagemakerruntime::Client::from_conf(conf);
+    let err = rt
+        .invoke_endpoint_async()
+        .endpoint_name("ep")
+        .input_location("s3://b/k")
+        .send()
+        .await
+        .expect_err("not async")
+        .into_service_error();
+    assert!(
+        matches!(
+            err,
+            aws_sdk_sagemakerruntime::operation::invoke_endpoint_async::InvokeEndpointAsyncError::ValidationError(_)
+        ),
+        "{err:?}"
+    );
+}

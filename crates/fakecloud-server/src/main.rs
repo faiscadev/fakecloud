@@ -7407,7 +7407,12 @@ async fn main() {
             s3_state.clone(),
         ));
         sagemaker_s3.set_s3_store(s3_store.clone());
-        let sagemaker_bus = Arc::new(DeliveryBus::new().with_s3(sagemaker_s3));
+        // Asynchronous inference notifies its success and error topics.
+        let sagemaker_bus = Arc::new(
+            DeliveryBus::new()
+                .with_s3(sagemaker_s3)
+                .with_sns(sns_delivery.clone()),
+        );
         sagemaker_service =
             sagemaker_service.with_endpoint_runtime(rt.clone(), Some(sagemaker_bus));
         // No container survives a restart: bring back the endpoints that were

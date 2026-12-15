@@ -284,7 +284,7 @@ pub(crate) async fn call_container(
     accept: Option<&str>,
     body: Bytes,
 ) -> Result<ContainerReply, AwsServiceError> {
-    let resp = post_container(
+    call_container_within(
         http,
         container,
         headers,
@@ -292,6 +292,28 @@ pub(crate) async fn call_container(
         accept,
         body,
         INVOCATION_TIMEOUT,
+    )
+    .await
+}
+
+/// [`call_container`] with its own time limit.
+pub(crate) async fn call_container_within(
+    http: &reqwest::Client,
+    container: &RunningContainer,
+    headers: &HeaderMap,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    body: Bytes,
+    timeout: Duration,
+) -> Result<ContainerReply, AwsServiceError> {
+    let resp = post_container(
+        http,
+        container,
+        headers,
+        content_type,
+        accept,
+        body,
+        timeout,
     )
     .await?;
     let content_type = content_type_of(&resp);
@@ -375,8 +397,7 @@ pub(crate) async fn invoke_stream(
     req: &AwsRequest,
 ) -> Result<AwsResponse, AwsServiceError> {
     let accept = header(&req.headers, "x-amzn-sagemaker-accept");
-    let mut content_type =
-        header(&req.headers, "x-amzn-sagemaker-content-type").map(str::to_string);
+    let mut content_type = header(&req.headers, "content-type").map(str::to_string);
     let mut body = req.body.clone();
     let last = selected.containers.len() - 1;
     for c in &selected.containers[..last] {
@@ -910,5 +931,28 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.code(), "ModelError");
+    }
+
+    #[tokio::test]
+    async fn a_stream_forwards_content_type_and_accept_to_the_container() {
+        let (port, mut seen) =
+            serve("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+        let sel = Selected {
+            variant: "v".into(),
+            containers: vec![container(port, None)],
+        };
+        let req = request(
+            "q",
+            &[
+                ("content-type", "text/csv"),
+                ("x-amzn-sagemaker-accept", "application/jsonlines"),
+            ],
+        );
+        invoke_stream(&reqwest::Client::new(), &sel, &req)
+            .await
+            .unwrap();
+        let text = seen.recv().await.unwrap().to_ascii_lowercase();
+        assert!(text.contains("content-type: text/csv"), "{text}");
+        assert!(text.contains("accept: application/jsonlines"), "{text}");
     }
 }

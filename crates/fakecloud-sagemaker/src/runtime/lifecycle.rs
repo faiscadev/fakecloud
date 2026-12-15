@@ -19,7 +19,7 @@
 //! `InService` as soon as the record is written, and invoking it answers
 //! `ServiceUnavailable`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -83,18 +83,43 @@ pub struct Lifecycle {
     runtime: Arc<EndpointRuntime>,
     artifacts: Arc<dyn ModelArtifacts>,
     convergence: Mutex<Convergence>,
+    /// The bus asynchronous invocations read and write S3 and notify SNS on.
+    bus: Option<Arc<DeliveryBus>>,
+    /// Per-endpoint permits bounding concurrent asynchronous invocations.
+    async_slots: Mutex<HashMap<String, (usize, Arc<tokio::sync::Semaphore>)>>,
 }
 
 impl Lifecycle {
     pub fn new(runtime: Arc<EndpointRuntime>, bus: Option<Arc<DeliveryBus>>) -> Self {
-        let artifacts: Arc<dyn ModelArtifacts> = match bus {
-            Some(bus) => Arc::new(BusArtifacts(bus)),
+        let artifacts: Arc<dyn ModelArtifacts> = match &bus {
+            Some(bus) => Arc::new(BusArtifacts(bus.clone())),
             None => Arc::new(NoArtifacts),
         };
         Self {
             runtime,
             artifacts,
             convergence: Mutex::new(Convergence::default()),
+            bus,
+            async_slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn bus(&self) -> Option<&Arc<DeliveryBus>> {
+        self.bus.as_ref()
+    }
+
+    /// The semaphore bounding endpoint `key`'s asynchronous invocations to
+    /// `permits` at once. A changed size replaces the semaphore; invocations
+    /// already holding the old one finish under it.
+    pub(crate) fn async_slots(&self, key: &str, permits: usize) -> Arc<tokio::sync::Semaphore> {
+        let mut g = self.async_slots.lock();
+        match g.get(key) {
+            Some((n, s)) if *n == permits => s.clone(),
+            _ => {
+                let s = Arc::new(tokio::sync::Semaphore::new(permits));
+                g.insert(key.to_string(), (permits, s.clone()));
+                s
+            }
         }
     }
 
