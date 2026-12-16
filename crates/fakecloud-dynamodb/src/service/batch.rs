@@ -39,6 +39,16 @@ fn schema_mismatch() -> AwsServiceError {
     )
 }
 
+// A put that leaves the item unchanged must not produce a MODIFY record.
+// DynamoDB compares sets without regard to order, including inside maps and lists.
+fn same_item(old: &HashMap<String, AttributeValue>, new: &HashMap<String, AttributeValue>) -> bool {
+    old.len() == new.len()
+        && old.iter().all(|(name, value)| {
+            new.get(name)
+                .is_some_and(|other| super::attribute_values_equal(value, other))
+        })
+}
+
 /// The ceiling on the aggregate size of the items one transaction writes.
 const MAX_TRANSACTION_BYTES: i64 = 4 * 1024 * 1024;
 
@@ -488,12 +498,32 @@ impl DynamoDbService {
                     normalize_item_numbers(&mut item);
                     let key = extract_key(table, &item);
                     keys_for_icm.push(key.clone());
-                    if wants_capacity {
+                    let old = if wants_capacity || table.stream_enabled {
                         table.ensure_key_index();
-                        let old = table.find_item_index(&key).map(|i| &table.items[i]);
+                        table.find_item_index(&key).map(|i| &table.items[i])
+                    } else {
+                        None
+                    };
+                    if wants_capacity {
                         consumed.add(&item_write_consumed(table, old, Some(&item)));
                     }
+                    let record =
+                        if table.stream_enabled && !old.is_some_and(|v| same_item(v, &item)) {
+                            crate::streams::generate_stream_record(
+                                table,
+                                if old.is_some() { "MODIFY" } else { "INSERT" },
+                                key,
+                                old.cloned(),
+                                Some(item.clone()),
+                                &req.region,
+                            )
+                        } else {
+                            None
+                        };
                     table.put_item_at_key(item);
+                    if let Some(record) = record {
+                        crate::streams::add_stream_record(table, record);
+                    }
                 } else if let Some(del_req) = request.get("DeleteRequest") {
                     let key: HashMap<String, AttributeValue> =
                         serde_json::from_value(del_req["Key"].clone()).unwrap_or_default();
@@ -503,7 +533,18 @@ impl DynamoDbService {
                         let old = table.find_item_index(&key).map(|i| &table.items[i]);
                         consumed.add(&item_write_consumed(table, old, None));
                     }
-                    table.remove_item_by_key(&key);
+                    if let Some(old) = table.remove_item_by_key(&key) {
+                        if let Some(record) = crate::streams::generate_stream_record(
+                            table,
+                            "REMOVE",
+                            key,
+                            Some(old),
+                            None,
+                            &req.region,
+                        ) {
+                            crate::streams::add_stream_record(table, record);
+                        }
+                    }
                 }
             }
 
@@ -1809,6 +1850,117 @@ mod tests {
             .get("Widgets")
             .unwrap();
         assert_eq!(table.items.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn batch_write_item_streams_only_actual_changes() {
+        use fakecloud_core::service::AwsService;
+
+        let state = make_state();
+        seed_table_with_stream(&state, "Widgets");
+        let svc = DynamoDbService::new(state.clone());
+        let streams = crate::DynamoDbStreamsService::new(state);
+        let iterator = streams
+            .handle(req_for(
+                "GetShardIterator",
+                json!({
+                    "StreamArn": "arn:aws:dynamodb:us-east-1:123456789012:table/Widgets/stream/lbl",
+                    "ShardId": "shardId-00000000000000000000-00000001",
+                    "ShardIteratorType": "LATEST",
+                }),
+            ))
+            .await
+            .unwrap();
+        let batch = |writes: Value| {
+            svc.handle(req_for(
+                "BatchWriteItem",
+                json!({"RequestItems": {"Widgets": writes}}),
+            ))
+        };
+        let key = json!({"pk": {"S": "a"}});
+        let before = json!({"pk": {"S": "a"}, "status": {"S": "scheduled"}});
+        let after = json!({"pk": {"S": "a"}, "status": {"S": "queued"}});
+        batch(json!([
+            {"PutRequest": {"Item": before}},
+            {"DeleteRequest": {"Key": {"pk": {"S": "missing"}}}},
+        ]))
+        .await
+        .unwrap();
+        // Repeating the same put should produce only one MODIFY record.
+        for _ in 0..2 {
+            batch(json!([{"PutRequest": {"Item": after}}]))
+                .await
+                .unwrap();
+        }
+        batch(json!([{"DeleteRequest": {"Key": key}}]))
+            .await
+            .unwrap();
+
+        let response = streams
+            .handle(req_for("GetRecords", response_body(&iterator)))
+            .await
+            .unwrap();
+        let body = response_body(&response);
+        let records = body["Records"].as_array().unwrap();
+        assert_eq!(records.len(), 3);
+        for record in records {
+            assert_eq!(record["dynamodb"]["Keys"], key);
+        }
+        assert_eq!(records[0]["eventName"], "INSERT");
+        assert!(records[0]["dynamodb"].get("OldImage").is_none());
+        assert_eq!(records[0]["dynamodb"]["NewImage"], before);
+        assert_eq!(records[1]["eventName"], "MODIFY");
+        assert_eq!(records[1]["dynamodb"]["OldImage"], before);
+        assert_eq!(records[1]["dynamodb"]["NewImage"], after);
+        assert_eq!(records[2]["eventName"], "REMOVE");
+        assert_eq!(records[2]["dynamodb"]["OldImage"], after);
+        assert!(records[2]["dynamodb"].get("NewImage").is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_write_item_respects_each_tables_stream_settings() {
+        let state = make_state();
+        seed_table_with_stream(&state, "KeysOnly");
+        seed_table_with_stream(&state, "Disabled");
+        {
+            let mut accounts = state.write();
+            let tables = &mut accounts.regional_mut("123456789012", "us-east-1").tables;
+            tables.get_mut("KeysOnly").unwrap().stream_view_type = Some("KEYS_ONLY".into());
+            tables.get_mut("Disabled").unwrap().stream_enabled = false;
+        }
+        let svc = DynamoDbService::new(state.clone());
+        for tags in [["x", "y"], ["y", "x"]] {
+            let writes = json!([
+                {"PutRequest": {"Item": {"pk": {"S": "a"}, "tags": {"SS": tags}}}},
+                {"PutRequest": {"Item": {"pk": {"S": "b"}}}},
+            ]);
+            svc.batch_write_item(&req_for(
+                "BatchWriteItem",
+                json!({
+                    "RequestItems": {"KeysOnly": writes, "Disabled": writes},
+                    "ReturnConsumedCapacity": "TOTAL",
+                }),
+            ))
+            .unwrap();
+        }
+        let accounts = state.read();
+        let tables = &accounts
+            .regional("123456789012", "us-east-1")
+            .unwrap()
+            .tables;
+        assert_eq!(tables["Disabled"].items.len(), 2);
+        assert!(tables["Disabled"].stream_records.read().is_empty());
+        let records = tables["KeysOnly"].stream_records.read();
+        assert_eq!(
+            records.len(),
+            2,
+            "reordering a set does not change the item"
+        );
+        for record in records.iter() {
+            assert_eq!(record.event_name, "INSERT");
+            assert!(record.dynamodb.new_image.is_none());
+            assert!(record.dynamodb.old_image.is_none());
+        }
     }
 
     #[tokio::test]
