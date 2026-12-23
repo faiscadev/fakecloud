@@ -330,11 +330,10 @@ pub(super) fn service_protocol(service_name: &str) -> Protocol {
 }
 
 /// Services whose wire format is awsJson1.x but which carry the
-/// `aws.protocols#awsQueryCompatible` trait, so their `__type` values
-/// follow the awsQuery `<Code>` convention (preserved for legacy
-/// SDK compatibility). The shape-level `awsQueryError` trait is the
-/// authoritative wire code for these services even though they speak
-/// JSON. Currently SQS is the only such service in the vendored models.
+/// `aws.protocols#awsQueryCompatible` trait: their JSON errors name the
+/// shape in `__type` and carry the shape-level `awsQueryError` code in
+/// `x-amzn-query-error`. The probe calls SQS over the query protocol, where
+/// that code is the `<Code>`. Currently SQS is the only service listed here.
 pub(super) fn is_aws_query_compatible_service(service_name: &str) -> bool {
     matches!(service_name, "sqs")
 }
