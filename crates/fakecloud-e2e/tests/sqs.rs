@@ -2108,6 +2108,34 @@ async fn sqs_query_protocol_receive_returns_message_attributes() {
     );
 }
 
+/// The JSON protocol's `__type` names the error's shape (botocore picks
+/// `QueueDoesNotExist` from it); the awsQuery code stays in the header.
+#[tokio::test]
+async fn sqs_json_missing_queue_error_names_the_shape() {
+    let server = TestServer::start().await;
+
+    let resp = reqwest::Client::new()
+        .post(server.endpoint())
+        .header("content-type", "application/x-amz-json-1.0")
+        .header("x-amz-target", "AmazonSQS.GetQueueUrl")
+        .header(
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/sqs/aws4_request, SignedHeaders=host, Signature=deadbeef",
+        )
+        .body(r#"{"QueueName":"does-not-exist"}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.headers()["x-amzn-query-error"],
+        "AWS.SimpleQueueService.NonExistentQueue;Sender"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["__type"], "com.amazonaws.sqs#QueueDoesNotExist");
+}
+
 /// Minimal percent-encoding for the queue URL used in the form body above
 /// (encodes the reserved characters that appear in an SQS queue URL).
 fn urlencoding_encode(s: &str) -> String {

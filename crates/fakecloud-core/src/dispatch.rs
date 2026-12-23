@@ -1709,14 +1709,26 @@ fn service_error_response(
         "request failed"
     );
     let error_headers = err.response_headers().to_vec();
+    let shape = query_compatible_error_shape(detected, err.code());
+    let mut extra_fields = err.extra_fields().to_vec();
+    if let Some(shape) = shape {
+        // Extra fields are written last, so this replaces the body's `__type`.
+        extra_fields.push(("__type".to_string(), format!("com.amazonaws.sqs#{shape}")));
+    }
     let mut resp = build_error_response_with_fields(
         err.status(),
         err.code(),
         &err.message(),
         request_id,
         error_envelope,
-        err.extra_fields(),
+        &extra_fields,
     );
+    // The awsQuery code moves to the header SDKs report the error code from.
+    if shape.is_some() {
+        if let Ok(val) = http::HeaderValue::from_str(&format!("{};Sender", err.code())) {
+            resp.headers_mut().insert("x-amzn-query-error", val);
+        }
+    }
     for (k, v) in &error_headers {
         if let (Ok(name), Ok(val)) = (
             k.parse::<http::header::HeaderName>(),
@@ -3433,6 +3445,83 @@ fn access_denied_code(service: &str, protocol: AwsProtocol) -> &'static str {
 /// as the error's code.
 const QUERY_COMPATIBLE_JSON_SERVICES: &[&str] = &["sqs"];
 
+/// SQS's modeled errors that carry an awsQuery code, as `(code, shape name)`.
+/// Services raise the code; the JSON protocol names the shape in `__type`.
+/// Matches `aws-models/sqs.json` (checked by a unit test).
+const SQS_ERROR_SHAPES: &[(&str, &str)] = &[
+    (
+        "AWS.SimpleQueueService.BatchEntryIdsNotDistinct",
+        "BatchEntryIdsNotDistinct",
+    ),
+    (
+        "AWS.SimpleQueueService.BatchRequestTooLong",
+        "BatchRequestTooLong",
+    ),
+    (
+        "AWS.SimpleQueueService.EmptyBatchRequest",
+        "EmptyBatchRequest",
+    ),
+    ("InvalidAddress", "InvalidAddress"),
+    (
+        "AWS.SimpleQueueService.InvalidBatchEntryId",
+        "InvalidBatchEntryId",
+    ),
+    ("InvalidSecurity", "InvalidSecurity"),
+    ("KMS.AccessDeniedException", "KmsAccessDenied"),
+    ("KMS.DisabledException", "KmsDisabled"),
+    ("KMS.InvalidKeyUsageException", "KmsInvalidKeyUsage"),
+    ("KMS.InvalidStateException", "KmsInvalidState"),
+    ("KMS.NotFoundException", "KmsNotFound"),
+    ("KMS.OptInRequired", "KmsOptInRequired"),
+    ("KMS.ThrottlingException", "KmsThrottled"),
+    (
+        "AWS.SimpleQueueService.MessageNotInflight",
+        "MessageNotInflight",
+    ),
+    ("OverLimit", "OverLimit"),
+    (
+        "AWS.SimpleQueueService.PurgeQueueInProgress",
+        "PurgeQueueInProgress",
+    ),
+    (
+        "AWS.SimpleQueueService.QueueDeletedRecently",
+        "QueueDeletedRecently",
+    ),
+    (
+        "AWS.SimpleQueueService.NonExistentQueue",
+        "QueueDoesNotExist",
+    ),
+    ("QueueAlreadyExists", "QueueNameExists"),
+    ("ReceiptHandleIsInvalid", "ReceiptHandleIsInvalid"),
+    ("RequestThrottled", "RequestThrottled"),
+    ("ResourceNotFoundException", "ResourceNotFoundException"),
+    (
+        "AWS.SimpleQueueService.TooManyEntriesInBatchRequest",
+        "TooManyEntriesInBatchRequest",
+    ),
+    (
+        "AWS.SimpleQueueService.UnsupportedOperation",
+        "UnsupportedOperation",
+    ),
+];
+
+/// The shape name a JSON error's `__type` carries in place of its awsQuery
+/// code, for a modeled error of an awsQuery-compatible service.
+fn query_compatible_error_shape(
+    detected: &protocol::DetectedRequest,
+    code: &str,
+) -> Option<&'static str> {
+    if detected.protocol != AwsProtocol::Json
+        || !QUERY_COMPATIBLE_JSON_SERVICES.contains(&detected.service.as_str())
+    {
+        return None;
+    }
+    SQS_ERROR_SHAPES
+        .iter()
+        .find(|(query_code, _)| *query_code == code)
+        .map(|(_, shape)| *shape)
+}
+
 /// The strict-mode refusal of a request its caller is not authorized for,
 /// shaped as the service answers it (see [`access_denied_code`]). On the
 /// JSON path of an awsQuery-compatible service (SQS), the body keeps the
@@ -3896,6 +3985,26 @@ mod tests {
                 "{name}: update QUERY_XML_NAMESPACES"
             );
         }
+    }
+
+    #[test]
+    fn sqs_error_shapes_match_the_model() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../aws-models/sqs.json");
+        let model: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let from_model: std::collections::BTreeMap<&str, &str> = model["shapes"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, shape)| {
+                let code = shape["traits"]["aws.protocols#awsQueryError"]["code"].as_str()?;
+                Some((code, id.strip_prefix("com.amazonaws.sqs#")?))
+            })
+            .collect();
+        let table: std::collections::BTreeMap<&str, &str> =
+            SQS_ERROR_SHAPES.iter().copied().collect();
+        assert_eq!(table, from_model, "update SQS_ERROR_SHAPES");
     }
 
     #[tokio::test]
@@ -4601,6 +4710,75 @@ mod tests {
             AwsProtocol::RestJson.error_status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    /// SQS's JSON path names a modeled error by its shape in `__type`, which
+    /// is what SDKs pick the exception class from, and keeps the awsQuery code
+    /// in `x-amzn-query-error`, whether or not the service set that header.
+    #[tokio::test]
+    async fn sqs_json_errors_name_the_shape_and_keep_the_query_code() {
+        for (code, shape) in [
+            (
+                "AWS.SimpleQueueService.NonExistentQueue",
+                "QueueDoesNotExist",
+            ),
+            ("QueueAlreadyExists", "QueueNameExists"),
+            (
+                "AWS.SimpleQueueService.UnsupportedOperation",
+                "UnsupportedOperation",
+            ),
+        ] {
+            let detected = protocol::DetectedRequest {
+                service: "sqs".to_string(),
+                action: "GetQueueUrl".to_string(),
+                protocol: AwsProtocol::Json,
+            };
+            let err =
+                crate::service::AwsServiceError::aws_error(StatusCode::BAD_REQUEST, code, "m");
+            let envelope = ErrorEnvelope::for_request(&detected, &http::HeaderMap::new());
+            let resp = service_error_response(&err, &detected, "rid", envelope);
+            assert_eq!(
+                resp.headers()["x-amzn-query-error"],
+                format!("{code};Sender").as_str()
+            );
+            let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+            assert_eq!(body["__type"], format!("com.amazonaws.sqs#{shape}"));
+            assert_eq!(body["message"], "m");
+        }
+    }
+
+    /// Only SQS's modeled errors on the JSON protocol are renamed: the query
+    /// protocol keeps the awsQuery code in `<Code>`, and codes SQS does not
+    /// model, or other services' codes, pass through.
+    #[tokio::test]
+    async fn other_errors_keep_their_wire_code() {
+        for (service, protocol, code) in [
+            (
+                "sqs",
+                AwsProtocol::Query,
+                "AWS.SimpleQueueService.NonExistentQueue",
+            ),
+            ("sqs", AwsProtocol::Json, "InvalidParameterValue"),
+            ("dynamodb", AwsProtocol::Json, "ResourceNotFoundException"),
+        ] {
+            let detected = protocol::DetectedRequest {
+                service: service.to_string(),
+                action: String::new(),
+                protocol,
+            };
+            let err =
+                crate::service::AwsServiceError::aws_error(StatusCode::BAD_REQUEST, code, "m");
+            let envelope = ErrorEnvelope::for_request(&detected, &http::HeaderMap::new());
+            let resp = service_error_response(&err, &detected, "rid", envelope);
+            assert!(resp.headers().get("x-amzn-query-error").is_none());
+            let body = body_string(resp).await;
+            let expected = if protocol == AwsProtocol::Query {
+                format!("<Code>{code}</Code>")
+            } else {
+                format!("\"__type\":\"{code}\"")
+            };
+            assert!(body.contains(&expected), "{body}");
+        }
     }
 
     #[test]
