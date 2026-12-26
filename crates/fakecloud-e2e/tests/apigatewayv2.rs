@@ -1230,12 +1230,31 @@ fn zip_node_handler(source: &str) -> Vec<u8> {
 }
 
 /// Stand up an HTTP API (v2) whose `GET /hello` route proxies to a Lambda
-/// created from `handler_source`, returning `(server, invoke_url)`.
+/// created from `handler_source`, returning its invoke URL.
 async fn provision_v2_lambda_api(
     server: &TestServer,
     fn_name: &str,
     handler_source: &str,
     payload_format_version: &str,
+) -> String {
+    let integration_uri = format!("arn:aws:lambda:us-east-1:123456789012:function:{fn_name}");
+    provision_v2_lambda_api_with_integration_uri(
+        server,
+        fn_name,
+        handler_source,
+        payload_format_version,
+        &integration_uri,
+    )
+    .await
+}
+
+/// Like [`provision_v2_lambda_api`], with an explicit integration URI.
+async fn provision_v2_lambda_api_with_integration_uri(
+    server: &TestServer,
+    fn_name: &str,
+    handler_source: &str,
+    payload_format_version: &str,
+    integration_uri: &str,
 ) -> String {
     use aws_sdk_lambda::primitives::Blob;
     let lambda_client = server.lambda_client().await;
@@ -1269,9 +1288,7 @@ async fn provision_v2_lambda_api(
         .create_integration()
         .api_id(api_id)
         .integration_type(aws_sdk_apigatewayv2::types::IntegrationType::AwsProxy)
-        .integration_uri(format!(
-            "arn:aws:lambda:us-east-1:123456789012:function:{fn_name}"
-        ))
+        .integration_uri(integration_uri)
         .payload_format_version(payload_format_version)
         .send()
         .await
@@ -1296,6 +1313,33 @@ async fn provision_v2_lambda_api(
         .unwrap();
 
     format!("{}/prod/hello", server.endpoint())
+}
+
+/// An `AWS_PROXY` integration accepts the standard API Gateway Lambda
+/// invocation URI and routes it to the embedded function.
+#[tokio::test]
+async fn v2_lambda_proxy_accepts_invoke_uri() {
+    if !require_docker_or_skip("v2_lambda_proxy_accepts_invoke_uri") {
+        return;
+    }
+    let server = TestServer::start().await;
+    let function_arn = "arn:aws:lambda:us-east-1:123456789012:function:v2-invoke-uri-fn";
+    let integration_uri = format!(
+        "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/{function_arn}/invocations"
+    );
+    let url = provision_v2_lambda_api_with_integration_uri(
+        &server,
+        "v2-invoke-uri-fn",
+        "exports.handler = async () => ({ statusCode: 200, body: JSON.stringify({ message: 'ok' }) });",
+        "2.0",
+        &integration_uri,
+    )
+    .await;
+
+    let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, serde_json::json!({"message": "ok"}));
 }
 
 /// A Lambda handler that throws surfaces as HTTP 500

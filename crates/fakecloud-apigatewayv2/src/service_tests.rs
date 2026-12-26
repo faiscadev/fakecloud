@@ -1423,16 +1423,18 @@ use fakecloud_core::delivery::LambdaInvocationOutput;
 
 struct MockLambdaInvoker {
     response: Result<LambdaInvocationOutput, String>,
+    invoked_arns: Arc<RwLock<Vec<String>>>,
 }
 
 impl fakecloud_core::delivery::LambdaDelivery for MockLambdaInvoker {
     fn invoke_lambda(
         &self,
-        _function_arn: &str,
+        function_arn: &str,
         _payload: &str,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<LambdaInvocationOutput, String>> + Send>,
     > {
+        self.invoked_arns.write().push(function_arn.to_string());
         let res = self.response.clone();
         Box::pin(async move { res })
     }
@@ -1446,12 +1448,24 @@ fn make_svc_with_lambda(response: Result<Vec<u8>, String>) -> ApiGatewayV2Servic
 fn make_svc_with_lambda_output(
     response: Result<LambdaInvocationOutput, String>,
 ) -> ApiGatewayV2Service {
+    make_svc_with_recording_lambda(response).0
+}
+
+fn make_svc_with_recording_lambda(
+    response: Result<LambdaInvocationOutput, String>,
+) -> (ApiGatewayV2Service, Arc<RwLock<Vec<String>>>) {
     let state = make_state();
+    let invoked_arns = Arc::new(RwLock::new(Vec::new()));
     let delivery = Arc::new(
-        fakecloud_core::delivery::DeliveryBus::new()
-            .with_lambda(Arc::new(MockLambdaInvoker { response })),
+        fakecloud_core::delivery::DeliveryBus::new().with_lambda(Arc::new(MockLambdaInvoker {
+            response,
+            invoked_arns: invoked_arns.clone(),
+        })),
     );
-    ApiGatewayV2Service::new(state).with_delivery(delivery)
+    (
+        ApiGatewayV2Service::new(state).with_delivery(delivery),
+        invoked_arns,
+    )
 }
 
 #[tokio::test]
@@ -2505,6 +2519,58 @@ async fn execute_api_aws_proxy_unsupported_arn_returns_not_implemented() {
         msg.contains("NotImplemented"),
         "expected NotImplemented but got: {}",
         msg
+    );
+}
+
+/// An `AWS_PROXY` integration URI may be the standard API Gateway Lambda
+/// invocation URI rather than a bare function ARN.
+#[tokio::test]
+async fn execute_api_aws_proxy_accepts_lambda_invoke_uri() {
+    let (svc, invoked_arns) = make_svc_with_recording_lambda(Ok(LambdaInvocationOutput::success(
+        serde_json::json!({"statusCode": 200, "body": "ok"})
+            .to_string()
+            .into_bytes(),
+    )));
+    let api_id = create_api(&svc);
+    let integration_id = post_id(
+        &svc,
+        &format!("/v2/apis/{api_id}/integrations"),
+        serde_json::json!({
+            "integrationType": "AWS_PROXY",
+            "integrationUri": "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:123456789012:function:backend/invocations",
+            "payloadFormatVersion": "2.0",
+        }),
+        "integrationId",
+    )
+    .await;
+    post_id(
+        &svc,
+        &format!("/v2/apis/{api_id}/routes"),
+        serde_json::json!({
+            "routeKey": "GET /pets",
+            "target": format!("integrations/{integration_id}"),
+        }),
+        "routeId",
+    )
+    .await;
+    post_id(
+        &svc,
+        &format!("/v2/apis/{api_id}/stages"),
+        serde_json::json!({"stageName": "prod"}),
+        "stageName",
+    )
+    .await;
+
+    let resp = svc
+        .handle(make_request(Method::GET, "/prod/pets", ""))
+        .await
+        .unwrap();
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.body.expect_bytes(), b"ok".as_slice());
+    let invoked = invoked_arns.read();
+    assert_eq!(
+        invoked.as_slice(),
+        &["arn:aws:lambda:us-east-1:123456789012:function:backend".to_string()]
     );
 }
 
