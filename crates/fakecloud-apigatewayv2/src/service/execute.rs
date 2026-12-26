@@ -516,7 +516,10 @@ impl ApiGatewayV2Service {
                             )
                         })?;
 
-                    if is_lambda_arn(integration_uri) {
+                    let lambda_target = extract_lambda_arn(integration_uri).or_else(|| {
+                        is_lambda_arn(integration_uri).then(|| integration_uri.to_string())
+                    });
+                    if let Some(function_arn) = lambda_target {
                         // Honour the integration's payloadFormatVersion:
                         // "1.0" sends the REST-shaped envelope, "2.0" (the
                         // default) sends the HTTP-API envelope.
@@ -545,8 +548,7 @@ impl ApiGatewayV2Service {
                         // payload_v2 controls simple-response handling: 2.0
                         // (the default, !is_v1) serializes a statusCode-less
                         // return value as the body; 1.0 requires statusCode.
-                        lambda_proxy::invoke_lambda(delivery, integration_uri, event, !is_v1)
-                            .await?
+                        lambda_proxy::invoke_lambda(delivery, &function_arn, event, !is_v1).await?
                     } else {
                         dispatch_aws_service_integration(delivery, integration_uri, &req)?
                     }
